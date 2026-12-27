@@ -1,0 +1,51 @@
+# Новые файлы и каталоги остаются локальными до явного включения.
+/*
+
+# Архивы выпуска, пользовательские TXT и контрольные суммы
+/release/
+
+# Настройки Git и публичная документация
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CHANGELOG.md
+!/DEVELOPMENT.md
+!/VERSION
+!/LICENSE
+
+# Программа и команды запуска
+!/Start.cmd
+!/SystemInfo.cmd
+!/Build.cmd
+!/Release.cmd
+!/Test.cmd
+
+!/src/
+/src/*
+!/src/WindowsRecovery.ps1
+!/src/SystemInfo.psm1
+!/src/WindowsRecovery.cs
+!/src/WindowsRecovery.ico
+!/src/WindowsRecovery.manifest
+
+!/scripts/
+/scripts/*
+!/scripts/Build.ps1
+!/tests/
+/tests/*
+!/tests/Test-Recovery.ps1
+
+# Автоматизация GitHub
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/build.yml
+
+# Внутренние документы всегда остаются локальными
+AGENTS.md
+BACKLOG.md
+RESEARCH.md
+STATUS.md
+/docs/
+/commit-map-*.txt
