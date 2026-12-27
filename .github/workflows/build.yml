@@ -1,0 +1,44 @@
+name: Windows Recovery
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test and compile
+        if: github.event_name != 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          ./Test.cmd -Logic -NoPause
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./Test.cmd -Integration -NoPause
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./Build.cmd
+          exit $LASTEXITCODE
+
+      - name: Run the full suite and package a candidate
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: ./Release.cmd
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: WindowsRecovery-candidate
+          path: |
+            release/WindowsRecovery-*/*.zip
+            release/WindowsRecovery-*/SHA256SUMS.txt
+          if-no-files-found: error
