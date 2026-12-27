@@ -170,8 +170,11 @@ if ($TestExe) {
     # Exercise WM_DPICHANGED in the actual EXE form class without changing monitor settings.
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exePath))
     $built = $assembly.GetName().Version
+    $properties = [Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
     Assert-Check ($built -eq $projectVersion -and $built.Revision -gt 0 -and
-        [Diagnostics.FileVersionInfo]::GetVersionInfo($exePath).FileVersion -eq $built.ToString()) 'EXE and file properties match VERSION including build'
+        $properties.FileVersion -eq $built.ToString()) 'EXE and file properties match VERSION including build'
+    Assert-Check ($properties.CompanyName -ceq 'LWGAME TEAM' -and
+        $properties.LegalCopyright -cmatch '^Copyright \(C\) \d{4} LWGAME TEAM$') 'EXE publisher and copyright'
     $windowType = $assembly.GetType('RecoveryWindow', $true).FullName
     . Initialize-RecoveryWindow -layoutDpi 120
     $parent = New-Object RecoveryTests.BackgroundForm
@@ -1042,7 +1045,7 @@ function Test-LocalizedDialogs([bool]$ru) {
                     if ($theme -eq 'Dark') { $version += LocalText ' (сборка 12345)' ' (build 12345)' }
                     Assert-Check ($dialog.Text -eq $about.Text -and $dialog.AcceptButton -eq $dialog.CancelButton -and
                         $copy.Contains($appName) -and
-                        $dialog.Controls.Text -ccontains $version -and $copy -match '(?s)DISM.*SFC.*CHKDSK.*GNU GPLv3' -and
+                        $dialog.Controls.Text -ccontains $version -and $copy -match '(?s)DISM.*SFC.*CHKDSK.*LWGAME TEAM [|] GNU GPLv3' -and
                         $copy -notmatch 'PowerShell|GPL-3.0-only|LICENSE' -and !$copy.Contains($windowsLabel)) "$locale $theme localized About"
                 }
             } finally { $dialog.Dispose(); $appVersion = $sourceVersion }
