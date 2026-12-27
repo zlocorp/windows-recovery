@@ -40,5 +40,5 @@ jobs:
           name: WindowsRecovery-candidate
           path: |
             release/WindowsRecovery-*/*.zip
-            release/WindowsRecovery-*/SHA256SUMS.txt
+            release/WindowsRecovery-*/*.sha256
           if-no-files-found: error

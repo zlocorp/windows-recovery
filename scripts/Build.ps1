@@ -196,13 +196,11 @@ try {
         $zip = Join-Path $folder.FullName "$name.zip"
         $paths = foreach ($file in $files) { Join-Path $folder.FullName $file }
         Compress-Archive -LiteralPath $paths -DestinationPath $zip
-        $sums = Join-Path $folder.FullName 'SHA256SUMS.txt'
-        $lines = foreach ($path in $releaseExe, $zip, $sourceZip) {
-            $hash = Get-FileHash -LiteralPath $path -Algorithm SHA256
-            '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), [IO.Path]::GetFileName($path)
+        foreach ($path in $releaseExe, $zip, $sourceZip) {
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $fileName = [IO.Path]::GetFileName($path)
+            [IO.File]::WriteAllText("$path.sha256", "$hash *$fileName`n", [Text.Encoding]::ASCII)
         }
-        # Git for Windows sha256sum treats a carriage return as part of the filename.
-        [IO.File]::WriteAllText($sums, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
         Test-ReleaseArchive $zip $files $folder.FullName
         Test-ReleaseArchive $sourceZip $sources
         $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($releaseExe))
@@ -216,26 +214,18 @@ try {
             }
             Write-Output "PASS: EXE contains the current $file"
         }
-        $manifest = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($sums))
-        if ($manifest -cnotmatch '\A(?:[a-f0-9]{64}  [A-Za-z0-9_.-]+\n){3}\z') {
-            throw 'Invalid SHA256SUMS.txt format. Expected three SHA-256 hashes and LF line endings.'
+        foreach ($fileName in $exe.Name, "$name.zip", "$name-source.zip") {
+            $path = Join-Path $folder.FullName $fileName
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            $line = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$path.sha256"))
+            if ($line -cne "$actual *$fileName`n") { throw "Invalid checksum file: $fileName.sha256" }
+            Write-Output "PASS: SHA-256 - $fileName.sha256"
         }
-        $expectedNames = @($exe.Name, "$name.zip", "$name-source.zip")
-        $rows = $manifest.Split("`n")
-        for ($i = 0; $i -lt $expectedNames.Count; $i++) {
-            $fileName = $expectedNames[$i]
-            $actual = Get-FileHash -LiteralPath (Join-Path $folder.FullName $fileName) -Algorithm SHA256
-            if ($rows[$i].Substring(66) -cne $fileName -or $rows[$i].Substring(0,64) -ne $actual.Hash) {
-                throw "Invalid SHA256SUMS.txt entry for $fileName"
-            }
-        }
-        Write-Output 'PASS: SHA256SUMS.txt names, checksums and LF line endings'
         Write-Host "Folder: $($folder.FullName)"
         Write-Host "Archive: $zip"
         Write-Host "Source: $sourceZip"
-        Write-Host "Checksums: $sums"
         Write-Host 'Optional GitHub draft command (run from the project root after tagging):'
-        Write-Host "gh release create v$version --verify-tag --draft --title `"LWGAME Windows Recovery $version`" --generate-notes release/$name/$name.zip release/$name/$name-source.zip release/$name/SHA256SUMS.txt"
+        Write-Host "gh release create v$version --verify-tag --draft --title `"LWGAME Windows Recovery $version`" --generate-notes release/$name/$name.zip release/$name/$name-source.zip release/$name/$name.zip.sha256 release/$name/$name-source.zip.sha256 release/$name/WindowsRecovery.exe.sha256"
     }
 } finally {
     if ($buildLock) { $buildLock.Dispose() }
