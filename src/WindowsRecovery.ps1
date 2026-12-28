@@ -1767,15 +1767,14 @@ function Update-Recovery {
     $exited = $run.Process.HasExited
     if ($run.Out.Pending -or $run.Err.Pending -or !$exited) {
         if ($run.StepStatus -and !$run.OutputLost) {
-            $quiet = [Math]::Floor($duration.TotalSeconds - $run.LastOutput)
             $display = $run.StepStatus
             if ($exited) {
                 $display += LocalText '   Команда завершилась, читаем вывод…' '   Process exited, reading output…'
             } elseif ($null -ne $run.AtHundred) {
                 $wait = [Math]::Max(0.0, [Math]::Floor($duration.TotalSeconds - $run.AtHundred))
                 $display += LocalText "   Ожидаем завершения: $wait с" "   Waiting for completion: $wait s"
-            } elseif ($quiet -ge 1) {
-                $display += LocalText "   Без новых строк: $quiet с" "   No new lines for $quiet s"
+            } elseif ($duration.TotalSeconds - $run.LastOutput -ge 30) {
+                $display += LocalText '   Процесс ещё выполняется. Ждём обновления.' '   The process is still running. Waiting for an update.'
             }
             # Keep the waiting state readable without triggering a text change every second.
             $waiting = $display -ne $run.StepStatus -and !$exited

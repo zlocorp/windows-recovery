@@ -1599,18 +1599,33 @@ function Test-ProgressPause([bool]$ru) {
     $stop.Enabled = $true
     $pipe = @{Pending=$true}
     Add-RecoveryOutput "[== 80% ==]`r" $pipe
+    $normal = '1/2   dism.exe   80%'
+    $paused = $normal + (LocalText '   Процесс ещё выполняется. Ждём обновления.' '   The process is still running. Waiting for an update.')
+    $run.Clock.Elapsed = [timespan]::FromMilliseconds(29999)
+    Update-Recovery
+    Assert-Check ($status.Text -eq $normal) "no pause message before 30 seconds $ru"
+    $run.Clock.Elapsed = [timespan]::FromSeconds(30)
+    Update-Recovery
+    Assert-Check ($status.Text -eq $paused) "pause message at 30 seconds $ru"
     $run.Clock.Elapsed = [timespan]::FromSeconds(45)
     Update-Recovery
-    Assert-Check ($status.Text -match '1/2.*80%.*45' -and !$start.Enabled -and $stop.Enabled -and
+    Assert-Check ($status.Text -eq $paused -and !$start.Enabled -and $stop.Enabled -and
         $elapsed.Text -eq '00:00:45') "silent step still running $ru"
     $warning = LocalText 'Ошибка 50% файлов' 'Warning: 50% of files'
     Add-RecoveryOutput ($warning + "`n") @{}
     Update-Recovery
     Assert-Check ($progress.Value -eq 80 -and $status.Text -eq $run.StepStatus -and $status.Text -match '80%' -and
         (Get-ReportText).Contains($warning)) "warning resets silence without changing percent $ru"
+    $run.Clock.Elapsed = [timespan]::FromSeconds(74)
+    Update-Recovery
+    Assert-Check ($status.Text -eq $normal) "pause timer restarts after output $ru"
+    $run.Clock.Elapsed = [timespan]::FromSeconds(75)
+    Update-Recovery
+    Assert-Check ($status.Text -eq $paused) "pause message returns after another 30 seconds $ru"
     Add-RecoveryOutput '[== 98,' $pipe
     Add-RecoveryOutput "5% ==]`r" $pipe
-    Assert-Check ($progress.Value -eq 98 -and $status.Text -match '98,5%') "progress resumes after silence $ru"
+    Update-Recovery
+    Assert-Check ($progress.Value -eq 98 -and $status.Text -eq '1/2   dism.exe   98,5%') "progress resumes after silence $ru"
     $start.Enabled = $true
     $stop.Enabled = $false
 }
