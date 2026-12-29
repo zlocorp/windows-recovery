@@ -620,6 +620,13 @@ function Test-HardwareFormatting {
     $ru = $false
     $unit = 'GiB'
     Assert-Check ((Format-Space 512MB) -eq '512 MiB' -and (Format-Space 1GB) -eq '1 GiB') 'storage unit boundary'
+    $sections = @{}
+    Add-PeripheralSections $sections @{
+        Monitors=@(@{Name='Left';ScalePercent=125},@{Name='Right';ScalePercent=150},@{Name='Other'})
+    } $false
+    Assert-Check (($sections.Monitors -join ',') -match '^Left +\| 125%,Right +\| 150%,Other +\| -$') 'distinct monitor scales and unknown scale'
+    Add-PeripheralSections $sections @{ Monitors=@{Name='Panel'; Width=1280; Height=720; ScalePercent=0} } $false
+    Assert-Check ($sections.Monitors[0] -eq 'Panel | 1280 x 720') 'missing scale keeps resolution without a default percentage'
     $reportIdentity = '\bExampleHost\b'
     Assert-Check ((Format-HardwareName '  Audio [HD]  ') -ceq 'Audio [HD]') 'trim device names'
     $snapshot = @{CollectedAt=[datetime]'2026-01-02T12:34:56'; OperatingSystem=@{LastBootUpTime=[datetime]'2026-01-01T12:00:00'}}
@@ -3112,6 +3119,39 @@ function Test-SystemInfoModule {
     Assert-Check ($ruText -match 'Кэш L2' -and $ruText -match 'Максимум по данным BIOS' -and $enText -match '1[.,]2 V' -and
         $enText -match 'Firmware memory limit' -and $enText -notmatch 'Architecture:|Network adapters') 'standalone basic report in both languages'
     Assert-Check (($sample.Audio | Format-LWSystemInfo -Language en) -match 'Test audio') 'explicit sound selection without other detailed sections'
+    $graphics = & $module {
+        function Get-CimInstance($Query) {
+            if ($Query -notlike '*PNPDeviceID*FROM Win32_VideoController') { throw 'Unexpected query' }
+            foreach ($id in '0002','0001','0003','0004','0005','0005','0006') {
+                @{Name='GPU'; PNPDeviceID="PCI\PRIVATE\$id"; AdapterRAM=4095MB; DriverVersion='1.2'}
+            }
+        }
+        function Get-ItemPropertyValue($LiteralPath,$Name) {
+            $id = $LiteralPath.Split('\')[-1]
+            if ($Name -eq 'Driver') { return "{4d36e968-e325-11ce-bfc1-08002be10318}\$id" }
+            if ($Name -ne 'HardwareInformation.qwMemorySize') { throw 'Unexpected value' }
+            switch ($id) {
+                '0001' { [long]512MB }
+                '0002' { 10GB }
+                '0003' { throw [UnauthorizedAccessException]::new('PRIVATE') }
+                '0004' { [int]512MB }
+                '0005' { 8GB }
+                '0006' { [long]0 }
+            }
+        }
+        Get-LWSystemInfo -Section Graphics
+    }
+    $cards = $graphics.Graphics
+    Assert-Check ($cards.Count -eq 7 -and $cards[0].VideoMemoryBytes -eq 10GB -and $cards[1].VideoMemoryBytes -eq 512MB -and
+        !($cards[2..6] | Where-Object { $_.VideoMemoryBytes -or $_.DriverVersion -ne '1.2' })) 'video memory by device, omit denied, wrong type, duplicate key and zero'
+    $panels = & $module { ConvertTo-Inventory @{Monitors=@{Name='Panel';Width=1920;Height=1080;ScalePercent=125}} @('Monitors') $false $null $false }
+    $json = @($graphics,$panels) | ConvertTo-Json -Depth 6
+    Assert-Check ($panels.Monitors[0].ScalePercent -eq 125 -and $json -notmatch 'PRIVATE|PNPDeviceID|AdapterRAM|4d36e968|HKLM') 'ordinary JSON keeps display scale without device or registry identifiers'
+    foreach ($language in 'ru','en') {
+        $report = (@($graphics,$panels) | Format-LWSystemInfo -Language $language) -join ' '
+        Assert-Check ($report -match '10 (ГиБ|GiB)' -and $report -match '512 (МиБ|MiB)' -and $report -match '1920 x 1080 \| 125%' -and
+            $report -notmatch '4095|PRIVATE|8 (ГиБ|GiB)') "ordinary graphics and display report $language"
+    }
     $json = @($sample.Basic,$sample.More,$sample.Audio) | ConvertTo-Json -Depth 6
     Assert-Check ($sample.More.Network[0].DriverVersion -eq '1.2.3.4' -and $sample.More.Processor[0].Architecture -eq 9 -and
         !$sample.More.Motherboard -and $sample.More.Storage.Drives[0].Model -eq 'SSD' -and

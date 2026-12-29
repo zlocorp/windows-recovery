@@ -78,6 +78,29 @@ function Read-CimData($query, $namespace = 'root/cimv2') {
     $rows
 }
 
+function Read-Graphics($controllers) {
+    $byDriver = @{}
+    $rows = foreach ($gpu in $controllers) {
+        $row = @{ Name=$gpu.Name; DriverVersion=$gpu.DriverVersion; DriverDate=$gpu.DriverDate }
+        $row
+        $id = $gpu.PNPDeviceID
+        if (!$id -or $id -notmatch '^[^\\]+\\[^\\]+\\[^\\]+$') { continue }
+        try {
+            # AdapterRAM is only 32 bits. Never join adapters by model or enumeration order.
+            $key = Get-ItemPropertyValue -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Enum\$id" -Name Driver -ErrorAction Stop
+            if ($key -notmatch '^\{4d36e968-e325-11ce-bfc1-08002be10318\}\\\d{4}$') { continue }
+            if ($byDriver.ContainsKey($key)) {
+                $byDriver[$key].Remove('VideoMemoryBytes')
+                continue
+            }
+            $byDriver[$key] = $row
+            $bytes = Get-ItemPropertyValue -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$key" -Name 'HardwareInformation.qwMemorySize' -ErrorAction Stop
+            if ($bytes -is [long] -and $bytes -ge 1MB -and $bytes % 1KB -eq 0) { $row.VideoMemoryBytes = $bytes }
+        } catch { } # The driver may not publish a memory size.
+    }
+    $rows
+}
+
 function Get-PowerPlanCode($plan) {
     if (!$plan) { return }
     if ($plan -in 'Balanced','HighPerformance','PowerSaver','UltimatePerformance') { return $plan }
@@ -155,7 +178,9 @@ function Read-LWInventory($data, $isAdmin, $isHealth, $detailed, $Section, $tool
     if (!$isHealth) {
         if (!$Section -or 'Motherboard' -in $Section) { $data.BaseBoard = Read-CimData 'SELECT Manufacturer,Product,Version FROM Win32_BaseBoard' }
         if (!$Section -or 'BIOS' -in $Section) { $data.BIOS = Read-CimData 'SELECT Manufacturer,SMBIOSBIOSVersion,ReleaseDate,SMBIOSMajorVersion,SMBIOSMinorVersion FROM Win32_BIOS' }
-        if (!$Section -or 'Graphics' -in $Section) { $data.VideoController = Read-CimData 'SELECT Name,DriverVersion,DriverDate FROM Win32_VideoController' }
+        if (!$Section -or 'Graphics' -in $Section) {
+            $data.VideoController = Read-Graphics (Read-CimData 'SELECT Name,DriverVersion,DriverDate,PNPDeviceID FROM Win32_VideoController')
+        }
         if (!$Section -or 'Network' -in $Section) { $data.Network = Read-CimData 'SELECT InterfaceDescription,MediaConnectState,ReceiveLinkSpeed,TransmitLinkSpeed,PnPDeviceID FROM MSFT_NetAdapter WHERE HardwareInterface=TRUE AND Hidden=FALSE' 'root/StandardCimv2' }
         if (($detailed -and !$Section) -or 'Sound' -in $Section) {
             $data.Sound = Read-CimData 'SELECT Name,PNPDeviceID FROM Win32_SoundDevice'
@@ -268,6 +293,33 @@ struct Device {
 }
 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
 static extern bool EnumDisplayDevices(string device, int index, ref Device monitor, int flags);
+
+[StructLayout(LayoutKind.Sequential)]
+struct Point { public int X, Y; }
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+struct MonitorInfo {
+    public int Size;
+    public Point TopLeft, BottomRight, WorkTopLeft, WorkBottomRight;
+    public int Flags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+}
+[DllImport("user32.dll")]
+static extern IntPtr MonitorFromPoint(Point point, uint flags);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+[DllImport("shcore.dll")]
+static extern int GetScaleFactorForMonitor(IntPtr monitor, out int scale);
+public static int? ScalePercent(string device, int x, int y) {
+    IntPtr monitor = MonitorFromPoint(new Point { X=x, Y=y }, 0);
+    MonitorInfo info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+    if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info) ||
+        !String.Equals(info.Name, device, StringComparison.OrdinalIgnoreCase)) return null;
+    int scale;
+    // On failure Windows can still supply a fallback percentage.
+    if (GetScaleFactorForMonitor(monitor, out scale) != 0 || scale < 100 || scale > 500) return null;
+    return scale;
+}
+
 public static Mode CurrentMode(string device) {
     Mode mode = new Mode { Size = (ushort)Marshal.SizeOf(typeof(Mode)) };
     return EnumDisplaySettings(device, -1, ref mode) ? mode : new Mode();
@@ -303,17 +355,22 @@ public static System.Collections.Generic.IEnumerable<string> MonitorIds(string d
             $sizes = Read-Monitors 'SELECT InstanceName,MaxHorizontalImageSize,MaxVerticalImageSize FROM WmiMonitorBasicDisplayParams'
         }
         $ports = Read-Monitors 'SELECT InstanceName,VideoOutputTechnology FROM WmiMonitorConnectionParams'
+        # A custom desktop-wide scale may not match any DEVICE_SCALE_FACTOR value.
+        $customScale = (Get-ItemProperty -LiteralPath 'HKCU:\Control Panel\Desktop' -Name Win8DpiScaling -ErrorAction SilentlyContinue).Win8DpiScaling
         $screens = try { [Windows.Forms.Screen]::AllScreens } catch { Set-SourceState $data 'Screen' $null $_ }
         $data.Monitors = foreach ($screen in $screens) {
             try {
                 $display = [LWGAME.Hardware]::CurrentMode($screen.DeviceName)
                 $ids = @([LWGAME.Hardware]::MonitorIds($screen.DeviceName))
+                $scale = if (!$customScale -and $ids.Count -le 1) {
+                    try { [LWGAME.Hardware]::ScalePercent($screen.DeviceName, $screen.Bounds.X, $screen.Bounds.Y) } catch { }
+                }
                 if (!$ids.Count) { $ids = @('') }
                 foreach ($id in $ids) {
                     # Match the monitor interface to its WMI instance, never by enumeration order.
                     $key = ($id -replace '^\\\\\?\\|#\{.*$','').Replace('#','\')
                     @{ Name = (-join [char[]]$names[$key].UserFriendlyName).Trim([char]0).Trim(); Primary = $screen.Primary
-                       Width = $display.Width; Height = $display.Height; Frequency = $display.Frequency
+                       Width = $display.Width; Height = $display.Height; Frequency = $display.Frequency; ScalePercent = $scale
                        Year = $names[$key].YearOfManufacture; Port = $ports[$key].VideoOutputTechnology
                        WidthCm = $sizes[$key].MaxHorizontalImageSize; HeightCm = $sizes[$key].MaxVerticalImageSize }
                 }
@@ -586,6 +643,7 @@ function Get-MemoryUsage($os) {
 }
 
 function Add-PeripheralSections($sections, $data, $detailed) {
+    $unit = LocalText 'ГиБ' 'GiB'
     $battery = $data.Battery
     $sections[(LocalText 'Аккумулятор' 'Battery')] = @(
         if ($detailed) {
@@ -614,9 +672,10 @@ function Add-PeripheralSections($sections, $data, $detailed) {
     )
     $sections[(LocalText 'Видеокарты' 'Graphics adapters')] = @(Format-InfoTable @(
         foreach ($gpu in $data.VideoController) {
+            $memory = if ($gpu.VideoMemoryBytes -gt 0) { Format-Space $gpu.VideoMemoryBytes }
             $driver = if ($gpu.DriverVersion -match '^[0-9]+(?:\.[0-9]+)*$') { (LocalText 'Драйвер: ' 'Driver: ') + $gpu.DriverVersion }
             $date = if ($gpu.DriverDate -is [datetime]) { $gpu.DriverDate.ToString('d') }
-            ,@((Format-HardwareName $gpu.Name), $driver, $date)
+            ,@((Format-HardwareName $gpu.Name), $memory, $driver, $date)
         }
     ))
     if ($data.Sound) {
@@ -633,13 +692,14 @@ function Add-PeripheralSections($sections, $data, $detailed) {
         foreach ($monitor in $data.Monitors) {
             $resolution = if ($monitor.Width -gt 0 -and $monitor.Height -gt 0) { "$($monitor.Width) x $($monitor.Height)" }
             $refresh = if ($monitor.Frequency -gt 1) { (LocalText '{0} Гц' '{0} Hz') -f $monitor.Frequency }
+            $scale = if ($monitor.ScalePercent -ge 100 -and $monitor.ScalePercent -le 500) { "$($monitor.ScalePercent)%" }
             $primary = if ($monitor.Primary) { LocalText 'Основной' 'Primary' }
             $dimensions = if ($detailed -and $monitor.WidthCm -gt 0 -and $monitor.HeightCm -gt 0) {
                 $diagonal = [Math]::Sqrt($monitor.WidthCm * $monitor.WidthCm + $monitor.HeightCm * $monitor.HeightCm) / 2.54
                 (LocalText '{0} x {1} см (~{2:0.#}″)' '{0} x {1} cm (~{2:0.#}″)') -f $monitor.WidthCm,$monitor.HeightCm,$diagonal
             }
             $year = if ($detailed -and $monitor.Year -ge 1990 -and $monitor.Year -le (Get-Date).Year) { [string]$monitor.Year }
-            ,@((Format-HardwareName $monitor.Name), $resolution, $refresh, $primary, $ports[[string]$monitor.Port], $dimensions, $year)
+            ,@((Format-HardwareName $monitor.Name), $resolution, $refresh, $scale, $primary, $ports[[string]$monitor.Port], $dimensions, $year)
         }
     ))
     $sections[(LocalText 'Сетевые адаптеры' 'Network adapters')] = @(Format-InfoTable @(
@@ -1057,10 +1117,10 @@ function ConvertTo-Inventory($data, $Section, $detailed, $version, $isAdmin) {
         if ($detailed) { $result.BatteryStatus = Select-InventoryFields $data.Battery 'AC Charge Seconds' }
     }
     if (!$Section -or 'Graphics' -in $Section) {
-        $result.Graphics = @(Select-InventoryFields $data.VideoController 'Name DriverVersion DriverDate')
+        $result.Graphics = @(Select-InventoryFields $data.VideoController 'Name VideoMemoryBytes DriverVersion DriverDate')
     }
     if (!$Section -or 'Monitors' -in $Section) {
-        $result.Monitors = @(Select-InventoryFields $data.Monitors 'Name Primary Width Height Frequency Port' 'Year WidthCm HeightCm')
+        $result.Monitors = @(Select-InventoryFields $data.Monitors 'Name Primary Width Height Frequency ScalePercent Port' 'Year WidthCm HeightCm')
     }
     if (!$Section -or 'Storage' -in $Section) {
         $result.Storage = Get-InventoryStorage $data $detailed $isAdmin
