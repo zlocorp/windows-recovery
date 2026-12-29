@@ -622,6 +622,11 @@ function Test-HardwareFormatting {
     Assert-Check ((Format-Space 512MB) -eq '512 MiB' -and (Format-Space 1GB) -eq '1 GiB') 'storage unit boundary'
     $reportIdentity = '\bExampleHost\b'
     Assert-Check ((Format-HardwareName '  Audio [HD]  ') -ceq 'Audio [HD]') 'trim device names'
+    $snapshot = @{CollectedAt=[datetime]'2026-01-02T12:34:56'; OperatingSystem=@{LastBootUpTime=[datetime]'2026-01-01T12:00:00'}}
+    Assert-Check ((Get-WindowsLines $snapshot $false $false) -contains 'Uptime: 1 d 00:34:56') 'uptime belongs to the captured inventory'
+    foreach ($name in ' Default   string ','N/A','To be filled by O.E.M.','Unknown') {
+        Assert-Check (!(Format-HardwareName $name)) "omit placeholder $name"
+    }
     foreach ($name in 'ExampleHost CPU','C:\Private\Model','Device@Bus','00:11:22:33:44:55','192.0.2.1',"GPU`nSerial") {
         Assert-Check (!(Format-HardwareName $name)) "suppress identifying hardware field $([regex]::Escape($name))"
     }
@@ -2588,7 +2593,9 @@ function Test-PartialInfo([bool]$ru) {
             $outputBox.Clear()
             Complete-SystemInfo $data
             $report = Get-ReportText
-            Assert-Check ($report -match '(?s)Win32_BIOS.*Win32_BaseBoard.*Win32_Battery.*Win32_Processor' -and
+            Assert-Check ($report -match '(?s)Win32_BIOS.*Win32_BaseBoard' -and
+                ($report -match 'Win32_Battery') -eq ($detail -or $kind -eq 'health') -and
+                ($report -match 'Win32_Processor') -eq ($detail -or $kind -eq 'health') -and
                 $report -notmatch 'PRIVATE' -and $status.Text -match $partial) "query outcomes $kind $detail $ru"
         }
     }
@@ -3132,6 +3139,64 @@ function Test-SystemInfoModule {
         Assert-Check (($report -match '32 °C \| Wear: 0% \| Power-on: 70 h') -eq $privileged -and
             ($report -match 'Uncorrected: 0') -eq $privileged -and ($report -match 'Encrypted \| Protection on') -eq $privileged -and
             ($json -match 'PowerOnHours|Protection|Wear|Temperature') -eq $privileged) "standalone privileged data admin=$privileged"
+    }
+}
+
+function Test-InventoryMenu {
+    $module = Import-Module (Join-Path $repoRoot 'src\SystemInfo.psm1') -Scope Local -PassThru -Force
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ("Report [1] " + [guid]::NewGuid())
+    [void][IO.Directory]::CreateDirectory($folder)
+    $original = [Console]::In
+    try {
+        $info = & $module {
+            function Get-CimInstance($Query) {
+                switch -Wildcard ($Query) {
+                    '*FROM Win32_SystemEnclosure' { @{ChassisTypes=@(13)} }
+                    '*FROM Win32_ComputerSystem' { @{Manufacturer='Example'; Model='Board   A'} }
+                    '*FROM Win32_BaseBoard' { @{Manufacturer='Example'; Product='Board A'; Version='Default string'} }
+                    '*FROM Win32_Processor' { @{Name='Example   CPU'; SocketDesignation='To Be Filled By O.E.M.'; SecondLevelAddressTranslationExtensions=$true} }
+                    '*FROM Win32_PhysicalMemory' {
+                        foreach ($bank in 'A2','B2') { @{DeviceLocator='DIMM 1'; BankLabel=$bank; DataWidth=64; Capacity=8GB} }
+                    }
+                    '*FROM Win32_PhysicalMemoryArray*' { @{MemoryDevices=4; MemoryErrorCorrection=5} }
+                    '*FROM MSFT_PhysicalDisk' {
+                        @{FriendlyName='Example SSD'; Size=64GB}
+                        @{FriendlyName='PRIVATE\Disk'; Size=16GB}
+                    }
+                }
+            }
+            Get-LWSystemInfo -Detailed -Section Computer,Motherboard,Processor,Memory,Storage
+        }
+        $text = $info | Format-LWSystemInfo -Language ru
+        $en = $info | Format-LWSystemInfo -Language en
+        Assert-Check ($text -match 'Моноблок' -and $text -match 'Шина: 64 бит' -and $text -match 'SLAT поддерживается' -and
+            $en -match 'All-in-one' -and $en -match 'Data width: 64 bits' -and $en -match 'ECC' -and $en -match 'SLAT supported') 'firmware details in both languages'
+        Assert-Check ($text -match '(?s)Example Board A.*Example CPU.*A2.*B2.*Example SSD' -and
+            $text -notmatch 'Материнская плата|DIMM 1|Default string|Сокет|PRIVATE') 'distinct banks, normalized names and safe disk fallback'
+        $info.Detailed = $false
+        $info.Memory.Modules[1].BankLabel = 'A2'
+        $brief = $info | Format-LWSystemInfo -Language en
+        Assert-Check ($brief -match '(?s)Module 1.*Module 2' -and $brief -notmatch 'ECC|SLAT|Data width|Sources') 'number ambiguous modules and omit routine query details'
+        $info.Detailed = $true
+        $text = $info | Format-LWSystemInfo -Language ru
+        $probe = @{}
+        [Console]::SetIn([IO.StringReader]::new("9`n1`n2`n1`n3`n0`n2`n"))
+        & $module {
+            param($info,$text,$folder,$probe)
+            function Get-Date { [datetime]'2026-01-02T12:34:56' }
+            function Set-Clipboard($Value) { $probe.Text = $Value }
+            function Get-LWSystemInfo { throw 'Repeated inventory' }
+            Show-InventoryMenu $info $text $folder
+        } $info $text $folder $probe 6>&1 | ForEach-Object { if ("$_" -match 'Не удалось сохранить|Could not save') { $probe.Collision = $true } }
+        Assert-Check ($probe.Collision -and [Console]::ReadLine() -eq '2') 'existing file refused, menu remains usable and zero exits'
+        $files = [IO.Directory]::GetFiles($folder)
+        $json = [IO.File]::ReadAllText(($files -like '*.json')[0])
+        Assert-Check ($files.Count -eq 2 -and [IO.File]::ReadAllText(($files -like '*.txt')[0]) -ceq $text -and
+            $probe.Text -ceq $text -and $json -notmatch 'PRIVATE|FriendlyName' -and ($json | ConvertFrom-Json).Computer.ChassisType -eq 13) 'one inventory for TXT, JSON and simulated clipboard'
+    } finally {
+        [Console]::SetIn($original)
+        foreach ($file in [IO.Directory]::GetFiles($folder)) { [IO.File]::Delete($file) }
+        [IO.Directory]::Delete($folder)
     }
 }
 
@@ -3847,7 +3912,7 @@ if ($Gui) {
                 Test-WimSource $false
             } finally { [IO.File]::Delete($fixture) }
         }
-        SystemInfo = { Test-SystemInfoModule }
+        SystemInfo = { Test-SystemInfoModule; Test-InventoryMenu }
         Encoding = {
             $pages = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
             Assert-Check ((Get-ToolEncoding 'chkdsk.exe').CodePage -eq [int]$pages.ACP -and (Get-ToolEncoding 'dism.exe').CodePage -eq [int]$pages.OEMCP) 'CHKDSK ANSI and DISM OEM'

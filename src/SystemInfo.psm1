@@ -11,7 +11,12 @@ function Format-HardwareName([string]$value) {
     if ($value -match $reportIdentity -or $value -match '[\x00-\x1f\\@|]|[A-Z]:/|\bS-1-\d+-|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b') { return }
     if ($value -match '::|\b(?:[0-9a-f]{1,4}:){3,}|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[a-z0-9]{5}-){4}[a-z0-9]{5}\b') { return }
     if ($value -match '\b(?:(?:[0-9a-f]{2}[:. -]?){5}[0-9a-f]{2}|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4})\b') { return }
-    $value.Trim()
+    $value = $value.Trim() -replace ' +',' '
+    if ($value -notmatch '^(Default string|To be filled by O\.E\.M\.?|System Product Name|System Manufacturer|x\.x|Unknown|None|N/A|)$') { $value }
+}
+
+function Format-InfoName($vendor, $product) {
+    (@(Format-HardwareName $vendor; Format-HardwareName $product) -join ' ')
 }
 
 function Get-WindowsLabel($info) {
@@ -49,7 +54,7 @@ function Set-SourceState($data, $name, $value, $failure) {
     }
 }
 
-function Get-SourceLines($sources) {
+function Get-SourceLines($sources, $includeAll) {
     if (!$sources) { return }
     $labels = @{
         OK = LocalText 'Получены данные' 'Data returned'
@@ -59,6 +64,7 @@ function Get-SourceLines($sources) {
         Failed = LocalText 'Ошибка запроса' 'Query failed'
     }
     foreach ($state in 'Denied','Unavailable','Failed','Empty','OK') {
+        if (!$includeAll -and $state -in 'OK','Empty') { continue }
         $names = @($sources.Keys | Where-Object { $sources[$_] -eq $state } | Sort-Object)
         if ($names) { "$($labels[$state]) — $($names -join ', ')" }
     }
@@ -105,6 +111,7 @@ function Read-LWInventory($data, $isAdmin, $isHealth, $detailed, $Section, $tool
         $data.OperatingSystem = Read-CimData 'SELECT OSArchitecture,InstallDate,OSLanguage,LastBootUpTime,TotalVisibleMemorySize,FreePhysicalMemory,NumberOfProcesses,SystemDrive FROM Win32_OperatingSystem'
     }
     if (!$Section -or 'Windows' -in $Section) {
+        $data.CollectedAt = Get-Date
         $licenses = @(Read-CimData "SELECT LicenseStatus FROM SoftwareLicensingProduct WHERE ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL AND LicenseIsAddon=FALSE")
         if ($licenses.Count -eq 1) { $data.License = $licenses[0].LicenseStatus }
         if (!$isHealth) { $data.TimeZone = [TimeZoneInfo]::Local.DisplayName }
@@ -125,19 +132,25 @@ function Read-LWInventory($data, $isAdmin, $isHealth, $detailed, $Section, $tool
     if (!$isHealth -and (!$Section -or 'Computer' -in $Section -or 'Processor' -in $Section -or 'Memory' -in $Section -or 'Windows' -in $Section)) {
         $data.ComputerSystem = Read-CimData 'SELECT Manufacturer,Model,TotalPhysicalMemory,AutomaticManagedPagefile,HypervisorPresent FROM Win32_ComputerSystem'
     }
+    if (!$isHealth -and (!$Section -or 'Computer' -in $Section)) {
+        $enclosure = @(Read-CimData 'SELECT ChassisTypes FROM Win32_SystemEnclosure')
+        if ($enclosure.Count -eq 1 -and $enclosure[0].ChassisTypes.Count -eq 1) {
+            $data.ChassisType = $enclosure[0].ChassisTypes[0]
+        }
+    }
     if (!$Section -or 'Processor' -in $Section) {
         if ($isHealth) {
             $data.Processor = Read-CimData 'SELECT LoadPercentage FROM Win32_Processor'
         } else {
-            $data.Processor = Read-CimData 'SELECT Name,NumberOfCores,NumberOfLogicalProcessors,L2CacheSize,L3CacheSize,MaxClockSpeed,SocketDesignation,VirtualizationFirmwareEnabled,Architecture,LoadPercentage,VMMonitorModeExtensions FROM Win32_Processor'
+            $data.Processor = Read-CimData 'SELECT Name,NumberOfCores,NumberOfLogicalProcessors,L2CacheSize,L3CacheSize,MaxClockSpeed,SocketDesignation,VirtualizationFirmwareEnabled,Architecture,LoadPercentage,VMMonitorModeExtensions,SecondLevelAddressTranslationExtensions FROM Win32_Processor'
         }
     }
     if (!$isHealth -and (!$Section -or 'Memory' -in $Section)) {
-        $data.PhysicalMemory = Read-CimData 'SELECT Capacity,DeviceLocator,SMBIOSMemoryType,ConfiguredClockSpeed,Manufacturer,PartNumber,FormFactor,Speed,ConfiguredVoltage FROM Win32_PhysicalMemory'
+        $data.PhysicalMemory = Read-CimData 'SELECT Capacity,DeviceLocator,BankLabel,DataWidth,SMBIOSMemoryType,ConfiguredClockSpeed,Manufacturer,PartNumber,FormFactor,Speed,ConfiguredVoltage FROM Win32_PhysicalMemory'
         if (!$data.PhysicalMemory) {
-            $data.PhysicalMemory = Read-CimData 'SELECT Capacity,DeviceLocator,MemoryType FROM Win32_PhysicalMemory'
+            $data.PhysicalMemory = Read-CimData 'SELECT Capacity,DeviceLocator,BankLabel,DataWidth,MemoryType FROM Win32_PhysicalMemory'
         }
-        $data.PhysicalMemoryArray = Read-CimData 'SELECT MemoryDevices,MaxCapacityEx FROM Win32_PhysicalMemoryArray WHERE Use=3'
+        $data.PhysicalMemoryArray = Read-CimData 'SELECT MemoryDevices,MaxCapacityEx,MemoryErrorCorrection FROM Win32_PhysicalMemoryArray WHERE Use=3'
     }
     if (!$isHealth) {
         if (!$Section -or 'Motherboard' -in $Section) { $data.BaseBoard = Read-CimData 'SELECT Manufacturer,Product,Version FROM Win32_BaseBoard' }
@@ -410,7 +423,8 @@ function Get-WindowsLines($data, $isHealth, $detailed) {
     }
     if ($os.LastBootUpTime -is [datetime]) {
         (LocalText 'Последняя загрузка: ' 'Last boot: ') + $os.LastBootUpTime.ToString('g')
-        $uptime = (Get-Date) - $os.LastBootUpTime
+        $now = if ($data.CollectedAt -is [datetime]) { $data.CollectedAt } else { Get-Date }
+        $uptime = $now - $os.LastBootUpTime
         if ($uptime.Ticks -ge 0) {
             (LocalText 'Время работы: {0} д {1:00}:{2:00}:{3:00}' 'Uptime: {0} d {1:00}:{2:00}:{3:00}') -f $uptime.Days,$uptime.Hours,$uptime.Minutes,$uptime.Seconds
         }
@@ -427,17 +441,23 @@ function Add-ComputerSections($sections, $data, $isHealth, $detailed, $admin) {
     }
     $bios = $data.BIOS
     $sections[(LocalText 'Компьютер и прошивка' 'Computer and firmware')] = @(
-        $model = Format-HardwareName "$($pc.Manufacturer) $($pc.Model)"
-        if ($model) { (LocalText 'Компьютер: ' 'Computer: ') + $model }
+        $computer = Format-InfoName $pc.Manufacturer $pc.Model
+        if ($computer) { (LocalText 'Компьютер: ' 'Computer: ') + $computer }
+        $chassis = switch ($data.ChassisType) {
+            { $_ -in 3,4,6,7 } { LocalText 'Настольный компьютер' 'Desktop' }
+            { $_ -in 9,10,14 } { LocalText 'Ноутбук' 'Laptop' }
+            13 { LocalText 'Моноблок' 'All-in-one' }
+            30 { LocalText 'Планшет' 'Tablet' }
+        }
+        if ($chassis) { (LocalText 'Тип компьютера: ' 'Computer type: ') + $chassis }
         foreach ($board in $data.BaseBoard) {
-            $model = Format-HardwareName "$($board.Manufacturer) $($board.Product)"
-            if ($model) { (LocalText 'Материнская плата: ' 'Motherboard: ') + $model }
-            if ($detailed -and $board.Version -and $board.Version.Trim() -notmatch '^(Default string|To be filled by O\.E\.M\.|x\.x|Unknown|None|N/A|)$') {
-                (LocalText 'Ревизия платы: ' 'Board revision: ') + (Format-HardwareName $board.Version)
-            }
+            $model = Format-InfoName $board.Manufacturer $board.Product
+            if ($model -and $model -ne $computer) { (LocalText 'Материнская плата: ' 'Motherboard: ') + $model }
+            $revision = Format-HardwareName $board.Version
+            if ($detailed -and $revision) { (LocalText 'Ревизия платы: ' 'Board revision: ') + $revision }
         }
         $version = Format-InfoLine @(
-            Format-HardwareName "$($bios.Manufacturer) $($bios.SMBIOSBIOSVersion)"
+            Format-InfoName $bios.Manufacturer $bios.SMBIOSBIOSVersion
             if ($bios.ReleaseDate -is [datetime]) { $bios.ReleaseDate.ToString('d') }
         )
         if ($version) { "BIOS: $version" }
@@ -479,7 +499,8 @@ function Add-ComputerSections($sections, $data, $isHealth, $detailed, $admin) {
             )
             Format-InfoLine @(
                 if ($cpu.MaxClockSpeed -gt 0) { (LocalText 'Максимальная частота: {0} МГц' 'Maximum clock: {0} MHz') -f $cpu.MaxClockSpeed }
-                if ($cpu.SocketDesignation) { (LocalText 'Сокет: ' 'Socket: ') + (Format-HardwareName $cpu.SocketDesignation) }
+                $socket = Format-HardwareName $cpu.SocketDesignation
+                if ($socket) { (LocalText 'Сокет: ' 'Socket: ') + $socket }
                 if ($cpu.VirtualizationFirmwareEnabled -eq $true) { LocalText 'Виртуализация в BIOS: включена' 'Firmware virtualization: enabled' }
                 elseif ($cpu.VirtualizationFirmwareEnabled -eq $false -and !$pc.HypervisorPresent) { LocalText 'Виртуализация в BIOS: отключена' 'Firmware virtualization: disabled' }
             )
@@ -489,6 +510,7 @@ function Add-ComputerSections($sections, $data, $isHealth, $detailed, $admin) {
                     if ($arch) { (LocalText 'Архитектура: ' 'Architecture: ') + $arch }
                     if ($cpu.VMMonitorModeExtensions -or $cpu.VirtualizationFirmwareEnabled) { LocalText 'Виртуализация поддерживается' 'Virtualization supported' }
                     elseif ($cpu.VMMonitorModeExtensions -eq $false -and !$pc.HypervisorPresent) { LocalText 'Виртуализация не заявлена' 'Virtualization not reported' }
+                    if ($cpu.SecondLevelAddressTranslationExtensions -eq $true) { LocalText 'SLAT поддерживается' 'SLAT supported' }
                 )
             }
         }
@@ -510,10 +532,23 @@ function Add-ComputerSections($sections, $data, $isHealth, $detailed, $admin) {
         if ($limits.Count -and $limits.Count -eq @($data.PhysicalMemoryArray).Count -and $limits.Sum * 1KB -ge $memory.Sum) {
             (LocalText 'Максимум по данным BIOS: ' 'Firmware memory limit: ') + (Format-Capacity ($limits.Sum * 1KB))
         }
+        if ($detailed -and $data.PhysicalMemoryArray -and !($data.PhysicalMemoryArray | Where-Object { $_.MemoryErrorCorrection -notin 5,6 })) {
+            LocalText 'Коррекция ошибок по данным BIOS: ECC' 'Firmware-reported error correction: ECC'
+        }
+        $locations = @($modules | ForEach-Object { Format-HardwareName $_.DeviceLocator })
+        $banks = @($modules | ForEach-Object { Format-HardwareName $_.BankLabel })
         $types = @{ 18='DDR'; 19='DDR2'; 24='DDR3'; 26='DDR4'; 27='LPDDR'; 28='LPDDR2'; 29='LPDDR3'; 30='LPDDR4'; 34='DDR5'; 35='LPDDR5' }
         $forms = @{ 8='DIMM'; 12='SO-DIMM'; 21='BGA'; 22='FPBGA'; 23='LGA' }
         Format-InfoTable @(
+            $index = 0
             foreach ($module in $modules) {
+                $index++
+                $location = Format-HardwareName $module.DeviceLocator
+                if ($location -and @($locations -eq $location).Count -gt 1) {
+                    $bank = Format-HardwareName $module.BankLabel
+                    if ($bank -and @($banks -eq $bank).Count -eq 1) { $location = $bank }
+                    else { $location = (LocalText 'Модуль ' 'Module ') + $index }
+                }
                 $capacity = if ($module.Capacity -gt 0) { Format-Capacity $module.Capacity }
                 $type = if ($module.SMBIOSMemoryType) { $types[[int]$module.SMBIOSMemoryType] }
                         else { $types[[int]$module.MemoryType] }
@@ -523,8 +558,9 @@ function Add-ComputerSections($sections, $data, $isHealth, $detailed, $admin) {
                 $rated = if ($detailed -and $module.Speed -gt 0 -and $module.Speed -lt 65535) { (LocalText 'Номинал: {0} МТ/с' 'Rated: {0} MT/s') -f $module.Speed }
                 $voltage = if ($module.ConfiguredVoltage -gt 0 -and $module.ConfiguredVoltage -lt 65535) { (LocalText '{0:0.###} В' '{0:0.###} V') -f ($module.ConfiguredVoltage / 1000) }
                 $factor = if ($detailed) { $forms[[int]$module.FormFactor] }
-                ,@((Format-HardwareName $module.DeviceLocator), $capacity, $type, $speed, $factor,
-                    (Format-HardwareName $module.Manufacturer), (Format-HardwareName $module.PartNumber), $rated, $voltage)
+                $width = if ($detailed -and $module.DataWidth -gt 0 -and $module.DataWidth -lt 65535) { (LocalText 'Шина: {0} бит' 'Data width: {0} bits') -f $module.DataWidth }
+                ,@($location, $capacity, $type, $speed, $factor,
+                    (Format-HardwareName $module.Manufacturer), (Format-HardwareName $module.PartNumber), $rated, $voltage, $width)
             }
         )
     )
@@ -724,8 +760,16 @@ function Add-WindowsSettings($sections, $settings) {
 function Get-InventoryStorage($data, $detailed, $admin) {
     $drives = foreach ($disk in ($data.DiskDrive | Sort-Object Number, { $_.DeviceId -as [int] })) {
         $item = Select-InventoryFields $disk 'Number Model Size MediaType BusType PartitionStyle HealthStatus' 'FirmwareVersion FirmwareRevision'
-        if (!$item) { continue }
         $other = Find-StorageDisk $disk $data.Disks
+        if (!$disk.Model -or !$disk.Model.Trim()) {
+            $model = Format-HardwareName $other.Model
+            if (!$model) { $model = Format-HardwareName $disk.FriendlyName }
+            if ($model) {
+                if (!$item) { $item = [pscustomobject]@{} }
+                $item | Add-Member -NotePropertyName Model -NotePropertyValue $model
+            }
+        }
+        if (!$item) { continue }
         if ($other) {
             $item | Add-Member -Force -NotePropertyMembers @{
                 Number=$other.Number
@@ -959,6 +1003,7 @@ function ConvertTo-Inventory($data, $Section, $detailed, $version, $isAdmin) {
     $result = [ordered]@{ Detailed=[bool]$detailed }
     if (!$Section -or 'Windows' -in $Section) {
         $result.Windows = [pscustomobject]@{
+            CollectedAt = $data.CollectedAt
             Version = Select-InventoryFields $version 'ProductName CurrentBuildNumber InstallationType DisplayVersion ReleaseId UBR'
             System = Select-InventoryFields $data.OperatingSystem 'OSArchitecture InstallDate OSLanguage LastBootUpTime' 'NumberOfProcesses'
             RunningServices = $(if ($detailed) { $data.RunningServices })
@@ -971,6 +1016,10 @@ function ConvertTo-Inventory($data, $Section, $detailed, $version, $isAdmin) {
     }
     if (!$Section -or 'Computer' -in $Section) {
         $result.Computer = Select-InventoryFields $data.ComputerSystem 'Manufacturer Model'
+        if ($data.ChassisType -is [ValueType]) {
+            if (!$result.Computer) { $result.Computer = [pscustomobject]@{} }
+            $result.Computer | Add-Member -NotePropertyName ChassisType -NotePropertyValue $data.ChassisType
+        }
     }
     if (!$Section -or 'Motherboard' -in $Section) {
         $result.Motherboard = @(Select-InventoryFields $data.BaseBoard 'Manufacturer Product' 'Version')
@@ -985,11 +1034,11 @@ function ConvertTo-Inventory($data, $Section, $detailed, $version, $isAdmin) {
         }
     }
     if (!$Section -or 'Processor' -in $Section) {
-        $result.Processor = @(Select-InventoryFields $data.Processor 'Name NumberOfCores NumberOfLogicalProcessors L2CacheSize L3CacheSize MaxClockSpeed SocketDesignation VirtualizationFirmwareEnabled' 'Architecture VMMonitorModeExtensions LoadPercentage')
+        $result.Processor = @(Select-InventoryFields $data.Processor 'Name NumberOfCores NumberOfLogicalProcessors L2CacheSize L3CacheSize MaxClockSpeed SocketDesignation VirtualizationFirmwareEnabled' 'Architecture VMMonitorModeExtensions SecondLevelAddressTranslationExtensions LoadPercentage')
         if ($data.ComputerSystem.HypervisorPresent) {
             foreach ($cpu in $result.Processor) {
                 # A running hypervisor can mask these capabilities.
-                foreach ($field in 'VirtualizationFirmwareEnabled','VMMonitorModeExtensions') {
+                foreach ($field in 'VirtualizationFirmwareEnabled','VMMonitorModeExtensions','SecondLevelAddressTranslationExtensions') {
                     if ($cpu.$field -eq $false) { $cpu.PSObject.Properties.Remove($field) }
                 }
             }
@@ -999,8 +1048,8 @@ function ConvertTo-Inventory($data, $Section, $detailed, $version, $isAdmin) {
         $result.Memory = [pscustomobject]@{
             TotalPhysicalMemory = $data.ComputerSystem.TotalPhysicalMemory
             Usage = $(if ($detailed) { Select-InventoryFields $data.OperatingSystem 'TotalVisibleMemorySize FreePhysicalMemory' })
-            Modules = @(Select-InventoryFields $data.PhysicalMemory 'Capacity DeviceLocator SMBIOSMemoryType MemoryType ConfiguredClockSpeed Manufacturer PartNumber ConfiguredVoltage' 'FormFactor Speed')
-            Arrays = @(Select-InventoryFields $data.PhysicalMemoryArray 'MemoryDevices MaxCapacityEx')
+            Modules = @(Select-InventoryFields $data.PhysicalMemory 'Capacity DeviceLocator BankLabel SMBIOSMemoryType MemoryType ConfiguredClockSpeed Manufacturer PartNumber ConfiguredVoltage' 'FormFactor Speed DataWidth')
+            Arrays = @(Select-InventoryFields $data.PhysicalMemoryArray 'MemoryDevices MaxCapacityEx' 'MemoryErrorCorrection')
         }
     }
     if (!$Section -or 'Battery' -in $Section) {
@@ -1054,6 +1103,8 @@ function Format-LWSystemInfo {
         $info = $InputObject
         $detailed = $info.Detailed
         $data = @{
+            CollectedAt = $info.Windows.CollectedAt
+            ChassisType = $info.Computer.ChassisType
             OperatingSystem = $info.Windows.System
             TimeZone = $info.Windows.TimeZone
             License = $info.Windows.License
@@ -1090,11 +1141,41 @@ function Format-LWSystemInfo {
         Add-ComputerSections $sections $data $false $detailed $true
         Add-PeripheralSections $sections $data $detailed
         [void](Add-StorageSections $sections $info.Storage $false $detailed)
-        $sections[(LocalText 'Источники' 'Sources')] = @(Get-SourceLines $info.Sources)
+        $sections[(LocalText 'Источники' 'Sources')] = @(Get-SourceLines $info.Sources $detailed)
         (Format-InventorySections $sections) -join "`r`n`r`n"
     }
 }
 
 if ($ExecutionContext.SessionState.Module) {
+    # Only the interactive CMD launcher calls this. Importing the module stays silent.
+    function Show-InventoryMenu($info, $text, $folder) {
+        $ru = $PSUICulture -like 'ru*'
+        $menu = LocalText '[1] Сохранить TXT   [2] Сохранить JSON   [3] Копировать текст   [0] Выход' '[1] Save TXT   [2] Save JSON   [3] Copy text   [0] Exit'
+        while ($true) {
+            Write-Host "`n$menu"
+            $choice = [Console]::ReadLine()
+            if ($null -eq $choice -or $choice -eq '0') { return }
+            if ($choice -eq '3') {
+                try {
+                    Set-Clipboard -Value $text -ErrorAction Stop
+                    Write-Host (LocalText 'Отчёт скопирован в буфер обмена.' 'Report copied to the clipboard.')
+                } catch { Write-Host (LocalText 'Не удалось скопировать отчёт.' 'Could not copy the report.') }
+                continue
+            }
+            if ($choice -notin '1','2') { continue }
+            try {
+                $extension = if ($choice -eq '1') { 'txt' } else { 'json' }
+                $content = if ($choice -eq '1') { $text } else { $info | ConvertTo-Json -Depth 6 }
+                $path = [IO.Path]::Combine($folder, ('SystemInfo-{0:yyyyMMdd-HHmmss-fff}.{1}' -f (Get-Date), $extension))
+                $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                try {
+                    $bytes = [Text.Encoding]::UTF8.GetBytes($content)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                } finally { $stream.Dispose() }
+                Write-Host ((LocalText 'Сохранено в ' 'Saved to ') + $path)
+            } catch { Write-Host (LocalText 'Не удалось сохранить отчёт рядом с SystemInfo.cmd.' 'Could not save the report beside SystemInfo.cmd.') }
+        }
+    }
+
     Export-ModuleMember -Function Get-LWSystemInfo, Format-LWSystemInfo
 }

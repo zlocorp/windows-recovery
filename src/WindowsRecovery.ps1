@@ -1512,7 +1512,7 @@ function Complete-SystemInfo($data) {
     }
     if ($problems.Count) { $sections.Insert(0, (LocalText 'Обнаруженные проблемы' 'Detected issues'), @(Format-InfoTable $problems)) }
     $blocks = Format-InventorySections $sections
-    $sourceLines = @(Get-SourceLines $data.Sources)
+    $sourceLines = @(Get-SourceLines $data.Sources ($isHealth -or $detailed -or !$blocks))
     $progress.Value = 100
     if ($blocks) { $outputBox.AppendText(($blocks -join "`r`n`r`n") + "`r`n") }
     if ($sourceLines) {
