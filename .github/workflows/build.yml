@@ -3,9 +3,9 @@ name: Windows Recovery
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,24 +18,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test and compile
-        if: github.event_name != 'workflow_dispatch'
+      - name: Run logic and integration tests
+        if: github.ref_type != 'tag'
         shell: pwsh
         run: |
           ./Test.cmd -Logic -NoPause
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./Test.cmd -Integration -NoPause
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./Build.cmd
           exit $LASTEXITCODE
 
       - name: Run the full suite and package a candidate
-        if: github.event_name == 'workflow_dispatch'
+        id: package
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
         shell: pwsh
-        run: ./Release.cmd
+        run: |
+          $version = [version](Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF_NAME -cne "v$($version.ToString(3))") {
+            throw 'The release tag must match X.Y.Z in VERSION.'
+          }
+          ./Release.cmd
+          exit $LASTEXITCODE
 
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.package.outcome == 'success'
         with:
           name: WindowsRecovery-candidate
           path: |
