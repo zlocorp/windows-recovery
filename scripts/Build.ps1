@@ -24,6 +24,12 @@ function ConvertTo-ReleaseText([string]$markdown) {
     return ($lines -join "`r`n") + "`r`n"
 }
 
+function Write-ReleaseChecksum($path) {
+    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $fileName = [IO.Path]::GetFileName($path)
+    [IO.File]::WriteAllText("$path.sha256", "$hash *$fileName`n", [Text.Encoding]::ASCII)
+}
+
 function Test-ReleaseArchive($path, $expected, $directory = $projectRoot) {
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
     try {
@@ -83,7 +89,7 @@ try {
     $fullVersion = "$version.$($current.Revision + 1)"
     if ($Release) {
         # Only ship these files, even if the project folder contains logs or personal files.
-        $files = 'WindowsRecovery.exe','README.txt','CHANGELOG.txt','LICENSE.txt'
+        $files = 'WindowsRecovery.exe','WindowsRecovery.exe.sha256','README.txt','CHANGELOG.txt','LICENSE.txt'
         $sources = @(
             'README.md','CHANGELOG.md','LICENSE',
             'VERSION','src/WindowsRecovery.ico','SystemInfo.cmd',
@@ -193,14 +199,12 @@ try {
         }
         [IO.File]::WriteAllText((Join-Path $folder.FullName 'README.txt'), $guide, [Text.Encoding]::UTF8)
         [IO.File]::WriteAllText((Join-Path $folder.FullName 'CHANGELOG.txt'), $changelog, [Text.Encoding]::UTF8)
+        Write-ReleaseChecksum $releaseExe
         $zip = Join-Path $folder.FullName "$name.zip"
         $paths = foreach ($file in $files) { Join-Path $folder.FullName $file }
         Compress-Archive -LiteralPath $paths -DestinationPath $zip
-        foreach ($path in $releaseExe, $zip, $sourceZip) {
-            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-            $fileName = [IO.Path]::GetFileName($path)
-            [IO.File]::WriteAllText("$path.sha256", "$hash *$fileName`n", [Text.Encoding]::ASCII)
-        }
+        Write-ReleaseChecksum $zip
+        Write-ReleaseChecksum $sourceZip
         Test-ReleaseArchive $zip $files $folder.FullName
         Test-ReleaseArchive $sourceZip $sources
         $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($releaseExe))
