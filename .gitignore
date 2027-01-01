@@ -13,6 +13,10 @@
 !/VERSION
 !/LICENSE
 
+!/assets/
+/assets/*
+!/assets/windows-recovery.png
+
 # Программа и команды запуска
 !/Start.cmd
 !/SystemInfo.cmd

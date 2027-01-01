@@ -78,6 +78,8 @@ $info | Format-LWSystemInfo -Language ru
 
 Если для сборки нужен новый файл, разрешите его в [.gitignore](.gitignore) правилом с `!` и добавьте в список `$repository` в [Build.ps1](scripts/Build.ps1).
 
+<a name="verify-download"></a>
+
 ## Как проверить скачанный файл
 
 Сохраните ZIP и одноимённый файл `.zip.sha256` в одной папке. Откройте в ней PowerShell и подставьте точное имя скачанного архива. Чтобы проверить саму программу, выполните те же команды в папке распакованного архива с `$file = 'WindowsRecovery.exe'`. Файл `WindowsRecovery.exe.sha256` уже лежит рядом с EXE.

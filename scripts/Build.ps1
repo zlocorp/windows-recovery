@@ -16,7 +16,7 @@ function ConvertTo-ReleaseText([string]$markdown) {
             $heading = "ВЕРСИЯ $($Matches[1]) ($($Matches[4]).$($Matches[3]).$($Matches[2]))"
             $heading
             '-' * $heading.Length
-        } elseif ($line -match '^#{1,6} +(.+)$') {
+        } elseif ($line -match '^#{1,6} +(?:🆕 |⚡ |🐛 )?(.+)$') {
             $Matches[1].ToUpperInvariant()
             if ($line.StartsWith('# ')) { '=' * $Matches[1].Length }
         } else {
@@ -98,7 +98,7 @@ try {
         # Only ship these files, even if the project folder contains logs or personal files.
         $files = 'WindowsRecovery.exe','WindowsRecovery.exe.sha256','README.txt','CHANGELOG.txt','LICENSE.txt'
         $repository = @(
-            'README.md','CHANGELOG.md','LICENSE',
+            'README.md','CHANGELOG.md','LICENSE','assets/windows-recovery.png',
             'VERSION','src/WindowsRecovery.ico','SystemInfo.cmd',
             'src/WindowsRecovery.ps1','src/SystemInfo.psm1','src/WindowsRecovery.cs','src/WindowsRecovery.manifest','Start.cmd',
             'scripts/Build.ps1','Build.cmd','Release.cmd','Test.cmd','tests/Test-Recovery.ps1',
@@ -128,6 +128,7 @@ try {
             throw 'LICENSE does not match the official GNU GPLv3 text. Check the file and line endings.'
         }
         $readme = Get-Content -LiteralPath .\README.md -Encoding UTF8 -Raw
+        $readme = $readme -replace '(?m)^<a name="[a-z0-9-]+"></a>\r?\n', ''
         $title = "LWGAME Windows Recovery $fullVersion"
         $sections = foreach ($name in 'Возможности','Использование','Отчёты','Лицензия','Обратная связь') {
             $section = [regex]::Match($readme, "(?ms)^## $name\r?\n.*?(?=^## |\z)").Value.Trim()
@@ -143,7 +144,7 @@ try {
         $guide = ConvertTo-ReleaseText $guide
         $changelog = ConvertTo-ReleaseText "LWGAME Windows Recovery`n$changelog"
         if (!$guide.Contains('ИСПОЛЬЗОВАНИЕ') -or !$changelog.Contains("ВЕРСИЯ $version (") -or
-            ($guide + $changelog) -match '(?m)^#|\]\(') {
+            ($guide + $changelog) -match '(?m)^#|\]\(|<a |<img |`|🆕|⚡|🐛') {
             throw 'Check release TXT headings and Markdown formatting.'
         }
         & .\tests\Test-Recovery.ps1 -Logic
