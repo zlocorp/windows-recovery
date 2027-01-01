@@ -36,7 +36,13 @@ jobs:
           if ($env:GITHUB_REF_NAME -cne "v$($version.ToString(3))") {
             throw 'The release tag must match X.Y.Z in VERSION.'
           }
-          ./Release.cmd
+          ./Release.cmd -KeepVersion
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $name = "WindowsRecovery-$version"
+          if (!(Test-Path -LiteralPath "release/$name/$name.zip" -PathType Leaf)) {
+            throw "Expected $name.zip for the tagged build."
+          }
+          git diff --exit-code HEAD -- VERSION
           exit $LASTEXITCODE
 
       - uses: actions/upload-artifact@v7

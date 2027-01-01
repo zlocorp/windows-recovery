@@ -3297,6 +3297,13 @@ function Format-LWSystemInfo { foreach ($value in $input) { "Report=$value" } }
             $failure = try { & $builder } catch { $_.Exception.Message }
             Assert-Check ($failure -cmatch 'in VERSION\.' -and [IO.File]::ReadAllText($versionFile) -ceq $invalid) "build preserves rejected VERSION $invalid"
         }
+        $failure = try { & $builder -KeepVersion } catch { $_.Exception.Message }
+        Assert-Check ($failure -eq '-KeepVersion requires -Release.') 'regular builds must advance VERSION'
+        foreach ($invalid in '1.2.3.0', '1.2.3.65535') {
+            [IO.File]::WriteAllText($versionFile, $invalid)
+            $failure = try { & $builder -Release -KeepVersion } catch { $_.Exception.Message }
+            Assert-Check ($failure -match 'released build number' -and [IO.File]::ReadAllText($versionFile) -ceq $invalid) "tag build rejects $invalid"
+        }
     } finally {
         [IO.File]::Delete((Join-Path $folder '.build.lock'))
         [IO.File]::Delete($versionFile)

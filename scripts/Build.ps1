@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 param(
     [switch]$Release,
+    [switch]$KeepVersion,
     [ValidatePattern('\A[0-9a-fA-F]{40}\z')]
     [string]$SigningThumbprint
 )
 
 $ErrorActionPreference = 'Stop'
+if ($KeepVersion -and !$Release) { throw '-KeepVersion requires -Release.' }
 $projectRoot = Split-Path -Parent $PSScriptRoot
 function ConvertTo-ReleaseText([string]$markdown) {
     $lines = foreach ($line in ($markdown.Trim() -split '\r?\n')) {
@@ -84,9 +86,14 @@ try {
         throw 'Expected X.Y.Z.B in VERSION.'
     }
     $current = [version]$saved
-    if ($current.Revision -ge 65534) { throw 'Build number exhausted in VERSION.' }
     $version = $current.ToString(3)
-    $fullVersion = "$version.$($current.Revision + 1)"
+    if ($KeepVersion) {
+        if ($current.Revision -lt 1 -or $current.Revision -gt 65534) { throw 'Expected a released build number in VERSION.' }
+        $fullVersion = $saved
+    } else {
+        if ($current.Revision -ge 65534) { throw 'Build number exhausted in VERSION.' }
+        $fullVersion = "$version.$($current.Revision + 1)"
+    }
     if ($Release) {
         # Only ship these files, even if the project folder contains logs or personal files.
         $files = 'WindowsRecovery.exe','WindowsRecovery.exe.sha256','README.txt','CHANGELOG.txt','LICENSE.txt'
@@ -155,8 +162,10 @@ try {
         if ([Reflection.AssemblyName]::GetAssemblyName($exe.FullName).Version.ToString() -ne $fullVersion -or
             $exe.VersionInfo.FileVersion -ne $fullVersion) { throw "Expected EXE version $fullVersion." }
         if ([IO.File]::ReadAllText($versionPath).Trim() -cne $saved) { throw 'VERSION changed during the build.' }
-        [IO.File]::WriteAllText("$prefix.tmp", "$fullVersion`n")
-        [IO.File]::Replace("$prefix.tmp", $versionPath, [NullString]::Value)
+        if (!$KeepVersion) {
+            [IO.File]::WriteAllText("$prefix.tmp", "$fullVersion`n")
+            [IO.File]::Replace("$prefix.tmp", $versionPath, [NullString]::Value)
+        }
     } finally {
         foreach ($suffix in '.cs','.manifest','.tmp') { [IO.File]::Delete($prefix + $suffix) }
     }
