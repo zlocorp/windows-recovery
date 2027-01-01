@@ -1,6 +1,8 @@
 name: Windows Recovery
 
 on:
+  release:
+    types: [published]
   push:
     branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
@@ -12,6 +14,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'release'
     runs-on: windows-2025
     outputs:
       package: ${{ steps.package.outputs.name }}
@@ -141,3 +144,31 @@ jobs:
             const { data: release } = await github.rest.repos.updateRelease({ ...target, draft: false })
             if (release.draft || !release.published_at || release.tag_name !== tag) throw Error('Publication verification failed')
             core.info('Published ' + release.html_url)
+
+  update-site:
+    # Releases published by GITHUB_TOKEN do not trigger a release event.
+    needs: publish
+    if: >-
+      !cancelled() && (needs.publish.result == 'success' ||
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Refresh the LWGAME TEAM catalog
+        env:
+          GH_TOKEN: ${{ secrets.SITE_ACTIONS_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::Set SITE_ACTIONS_TOKEN to refresh the website on release."
+            exit 0
+          fi
+          workflow=repos/zlocorp/zlocorp.github.io/actions/workflows/pages.yml
+          state=$(gh api "$workflow" --jq .state)
+          if [[ "$state" == disabled_inactivity ]]; then
+            gh api -X PUT "$workflow/enable"
+          elif [[ "$state" != active ]]; then
+            echo "::warning::Site workflow is $state. Skipping refresh."
+            exit 0
+          fi
+          gh api -X POST "$workflow/dispatches" -f ref=main
