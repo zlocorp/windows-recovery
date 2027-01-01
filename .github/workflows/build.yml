@@ -13,6 +13,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
+    outputs:
+      package: ${{ steps.package.outputs.name }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -42,6 +44,7 @@ jobs:
           if (!(Test-Path -LiteralPath "release/$name/$name.zip" -PathType Leaf)) {
             throw "Expected $name.zip for the tagged build."
           }
+          "name=$name" >> $env:GITHUB_OUTPUT
           git diff --exit-code HEAD -- VERSION
           exit $LASTEXITCODE
 
@@ -50,6 +53,72 @@ jobs:
         with:
           name: WindowsRecovery-candidate
           path: |
-            release/WindowsRecovery-*/*.zip
-            release/WindowsRecovery-*/*.sha256
+            release/${{ steps.package.outputs.name }}/*.zip
+            release/${{ steps.package.outputs.name }}/*.sha256
           if-no-files-found: error
+
+  draft:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && needs.build.outputs.package != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: WindowsRecovery-candidate
+          path: files
+
+      - name: Verify the release files and extract the changelog
+        working-directory: files
+        shell: bash
+        env:
+          PACKAGE: ${{ needs.build.outputs.package }}
+        run: |
+          sha256sum --check "$PACKAGE.zip.sha256" "$PACKAGE-source.zip.sha256"
+          unzip -p "$PACKAGE.zip" WindowsRecovery.exe > WindowsRecovery.exe
+          unzip -p "$PACKAGE.zip" WindowsRecovery.exe.sha256 | cmp - WindowsRecovery.exe.sha256
+          sha256sum --check WindowsRecovery.exe.sha256
+          cat *.sha256
+          unzip -p "$PACKAGE-source.zip" CHANGELOG.md | awk '/^## / {section++} section == 1' > ../notes.md
+          grep -q '^- ' ../notes.md
+
+      - name: Create and verify the draft
+        uses: actions/github-script@v8
+        env:
+          PACKAGE: ${{ needs.build.outputs.package }}
+        with:
+          script: |
+            const fs = require('node:fs')
+            const { createHash } = require('node:crypto')
+            const repo = context.repo
+            const tag = context.ref.slice('refs/tags/'.length)
+            const version = tag.slice(1)
+            const body = fs.readFileSync('notes.md', 'utf8').replace(/\r\n/g, '\n').trim()
+            if (!body.startsWith('## ' + version + ' - ')) throw Error('Wrong changelog section')
+            const releases = await github.paginate(github.rest.repos.listReleases, { ...repo, per_page: 100 })
+            if (releases.some(r => r.tag_name === tag)) throw Error('Release or draft already exists for ' + tag)
+
+            const pkg = process.env.PACKAGE
+            const files = [pkg + '.zip', pkg + '-source.zip', pkg + '.zip.sha256',
+                           pkg + '-source.zip.sha256', 'WindowsRecovery.exe.sha256']
+            const { data: draft } = await github.rest.repos.createRelease({
+              ...repo, tag_name: tag, target_commitish: context.sha, draft: true,
+              name: 'LWGAME Windows Recovery ' + version, body
+            })
+            core.info(draft.html_url)
+            const target = { ...repo, release_id: draft.id }
+            for (const name of files) {
+              const data = fs.readFileSync('files/' + name)
+              const digest = 'sha256:' + createHash('sha256').update(data).digest('hex')
+              const headers = { 'content-type': name.endsWith('.zip') ? 'application/zip' : 'text/plain' }
+              const { data: asset } = await github.rest.repos.uploadReleaseAsset({ ...target, name, data, headers })
+              if (asset.state !== 'uploaded' || asset.digest !== digest) throw Error('Upload mismatch: ' + name)
+              core.info(name + ' ' + asset.size + ' bytes ' + digest)
+            }
+            const { data: saved } = await github.rest.repos.getRelease(target)
+            if (!saved.draft || saved.published_at || saved.tag_name !== tag ||
+                saved.body.replace(/\r\n/g, '\n').trim() !== body || saved.assets.length !== files.length) {
+              throw Error('Draft verification failed')
+            }
+            core.info('Verified draft, changelog and five assets: ' + saved.html_url)
