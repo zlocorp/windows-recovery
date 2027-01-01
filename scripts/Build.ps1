@@ -32,7 +32,7 @@ function Write-ReleaseChecksum($path) {
     [IO.File]::WriteAllText("$path.sha256", "$hash *$fileName`n", [Text.Encoding]::ASCII)
 }
 
-function Test-ReleaseArchive($path, $expected, $directory = $projectRoot) {
+function Test-ReleaseArchive($path, $expected, $directory) {
     $archive = [IO.Compression.ZipFile]::OpenRead($path)
     try {
         if (Compare-Object $expected $archive.Entries.FullName -CaseSensitive) {
@@ -97,14 +97,13 @@ try {
     if ($Release) {
         # Only ship these files, even if the project folder contains logs or personal files.
         $files = 'WindowsRecovery.exe','WindowsRecovery.exe.sha256','README.txt','CHANGELOG.txt','LICENSE.txt'
-        $sources = @(
+        $repository = @(
             'README.md','CHANGELOG.md','LICENSE',
             'VERSION','src/WindowsRecovery.ico','SystemInfo.cmd',
             'src/WindowsRecovery.ps1','src/SystemInfo.psm1','src/WindowsRecovery.cs','src/WindowsRecovery.manifest','Start.cmd',
             'scripts/Build.ps1','Build.cmd','Release.cmd','Test.cmd','tests/Test-Recovery.ps1',
-            'DEVELOPMENT.md','.gitignore','.gitattributes'
+            'DEVELOPMENT.md','.gitignore','.gitattributes','.github/workflows/build.yml'
         )
-        $repository = $sources + '.github/workflows/build.yml'
         $changelog = Get-Content -LiteralPath .\CHANGELOG.md -Encoding UTF8 -Raw
         $headings = @($changelog -split '\r?\n' -match '^##\s')
         if (!$headings.Count -or $headings[0] -notmatch ('^## ' + [regex]::Escape($version) + ' - [0-9]{4}-[0-9]{2}-[0-9]{2}$')) {
@@ -140,6 +139,7 @@ try {
         if (!$guide.Contains('WindowsRecovery.exe') -or !$guide.Contains('logs')) {
             throw 'Missing quick start or report location in README.md.'
         }
+        $guide += "`n`nИсходный код версии $version — https://github.com/zlocorp/windows-recovery/tree/v$version"
         $guide = ConvertTo-ReleaseText $guide
         $changelog = ConvertTo-ReleaseText "LWGAME Windows Recovery`n$changelog"
         if (!$guide.Contains('ИСПОЛЬЗОВАНИЕ') -or !$changelog.Contains("ВЕРСИЯ $version (") -or
@@ -190,14 +190,7 @@ try {
         }
         $name = "WindowsRecovery-$fullVersion"
         $folder = New-Item -ItemType Directory -Path ".\release\$name"
-        $sourceZip = Join-Path $folder.FullName "$name-source.zip"
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $archive = [IO.Compression.ZipFile]::Open($sourceZip, 'Create')
-        try {
-            foreach ($file in $sources) {
-                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $projectRoot $file), $file)
-            }
-        } finally { $archive.Dispose() }
         $releaseExe = Join-Path $folder.FullName $exe.Name
         $license = Join-Path $folder.FullName 'LICENSE.txt'
         Copy-Item -LiteralPath $exe.FullName -Destination $releaseExe
@@ -213,9 +206,7 @@ try {
         $paths = foreach ($file in $files) { Join-Path $folder.FullName $file }
         Compress-Archive -LiteralPath $paths -DestinationPath $zip
         Write-ReleaseChecksum $zip
-        Write-ReleaseChecksum $sourceZip
         Test-ReleaseArchive $zip $files $folder.FullName
-        Test-ReleaseArchive $sourceZip $sources
         $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($releaseExe))
         foreach ($file in 'WindowsRecovery.ps1','SystemInfo.psm1') {
             $scriptStream = $assembly.GetManifestResourceStream($file)
@@ -227,18 +218,17 @@ try {
             }
             Write-Output "PASS: EXE contains the current $file"
         }
-        foreach ($fileName in $exe.Name, "$name.zip", "$name-source.zip") {
+        foreach ($fileName in $exe.Name, "$name.zip") {
             $path = Join-Path $folder.FullName $fileName
             $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
             $line = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$path.sha256"))
             if ($line -cne "$actual *$fileName`n") { throw "Invalid checksum file: $fileName.sha256" }
             Write-Output "PASS: SHA-256 - $fileName.sha256"
         }
+        Remove-Item -LiteralPath $paths
         Write-Host "Folder: $($folder.FullName)"
         Write-Host "Archive: $zip"
-        Write-Host "Source: $sourceZip"
-        Write-Host 'Optional GitHub draft command (run from the project root after tagging):'
-        Write-Host "gh release create v$version --verify-tag --draft --title `"LWGAME Windows Recovery $version`" --generate-notes release/$name/$name.zip release/$name/$name-source.zip release/$name/$name.zip.sha256 release/$name/$name-source.zip.sha256 release/$name/WindowsRecovery.exe.sha256"
+        Write-Host "Checksum: $zip.sha256"
     }
 } finally {
     if ($buildLock) { $buildLock.Dispose() }

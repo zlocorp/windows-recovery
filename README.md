@@ -6,7 +6,7 @@ LWGAME Windows Recovery помогает проверить Windows 10 и 11 н�
 
 ## Что скачать
 
-В разделе [Releases](https://github.com/zlocorp/windows-recovery/releases) скачайте ZIP с названием программы и номером сборки. Чтобы получить исходники этой сборки, скачайте архив с тем же номером и пометкой `-source`. В архиве **Code → Download ZIP** готовой программы нет.
+В разделе [Releases](https://github.com/zlocorp/windows-recovery/releases) скачайте архив `WindowsRecovery-X.Y.Z.B.zip` с номером сборки. В разделе **Source code** находятся исходники этой версии. Готовой программы в них нет.
 
 Для проверки архива скачайте одноимённый файл `.zip.sha256` в папку с ZIP. Для проверки самой программы после распаковки используйте `WindowsRecovery.exe.sha256` из архива. В обоих случаях откройте файл `.sha256` двойным щелчком в Total Commander или [сверьте сумму в Windows PowerShell](DEVELOPMENT.md#как-проверить-скачанный-файл).
 

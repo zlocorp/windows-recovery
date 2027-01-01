@@ -62,11 +62,11 @@ jobs:
         with:
           name: WindowsRecovery-candidate
           path: |
-            release/${{ steps.package.outputs.name }}/*.zip
-            release/${{ steps.package.outputs.name }}/*.sha256
+            release/${{ steps.package.outputs.name }}/${{ steps.package.outputs.name }}.zip
+            release/${{ steps.package.outputs.name }}/${{ steps.package.outputs.name }}.zip.sha256
           if-no-files-found: error
 
-  draft:
+  publish:
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && needs.build.outputs.package != ''
     runs-on: ubuntu-latest
@@ -78,21 +78,19 @@ jobs:
           name: WindowsRecovery-candidate
           path: files
 
-      - name: Verify the release files and extract the changelog
+      - name: Verify the ZIP and the bundled EXE
         working-directory: files
         shell: bash
         env:
           PACKAGE: ${{ needs.build.outputs.package }}
         run: |
-          sha256sum --check "$PACKAGE.zip.sha256" "$PACKAGE-source.zip.sha256"
+          sha256sum --check "$PACKAGE.zip.sha256"
           unzip -p "$PACKAGE.zip" WindowsRecovery.exe > WindowsRecovery.exe
-          unzip -p "$PACKAGE.zip" WindowsRecovery.exe.sha256 | cmp - WindowsRecovery.exe.sha256
+          unzip -p "$PACKAGE.zip" WindowsRecovery.exe.sha256 > WindowsRecovery.exe.sha256
           sha256sum --check WindowsRecovery.exe.sha256
           cat *.sha256
-          unzip -p "$PACKAGE-source.zip" CHANGELOG.md | awk '/^## / {section++} section == 1' > ../notes.md
-          grep -q '^- ' ../notes.md
 
-      - name: Create and verify the draft
+      - name: Publish the release after verifying the draft
         uses: actions/github-script@v8
         env:
           PACKAGE: ${{ needs.build.outputs.package }}
@@ -103,31 +101,43 @@ jobs:
             const repo = context.repo
             const tag = context.ref.slice('refs/tags/'.length)
             const version = tag.slice(1)
-            const body = fs.readFileSync('notes.md', 'utf8').replace(/\r\n/g, '\n').trim()
-            if (!body.startsWith('## ' + version + ' - ')) throw Error('Wrong changelog section')
+            async function verifyTag() {
+              const { data } = await github.rest.repos.getCommit({ ...repo, ref: 'tags/' + tag })
+              if (data.sha !== context.sha) throw Error('Release tag changed during the build')
+            }
+            await verifyTag()
+            const { data: log } = await github.rest.repos.getContent({ ...repo, ref: context.sha, path: 'CHANGELOG.md' })
+            const section = Buffer.from(log.content, 'base64').toString('utf8').split(/^## /m)[1]
+            if (!section?.startsWith(version + ' - ') || !/^- /m.test(section)) throw Error('Wrong changelog section')
+            const body = '## ' + section.replace(/\r\n/g, '\n').trim()
             const releases = await github.paginate(github.rest.repos.listReleases, { ...repo, per_page: 100 })
             if (releases.some(r => r.tag_name === tag)) throw Error('Release or draft already exists for ' + tag)
 
             const pkg = process.env.PACKAGE
-            const files = [pkg + '.zip', pkg + '-source.zip', pkg + '.zip.sha256',
-                           pkg + '-source.zip.sha256', 'WindowsRecovery.exe.sha256']
+            const files = [pkg + '.zip', pkg + '.zip.sha256']
             const { data: draft } = await github.rest.repos.createRelease({
               ...repo, tag_name: tag, target_commitish: context.sha, draft: true,
               name: 'LWGAME Windows Recovery ' + version, body
             })
             core.info(draft.html_url)
             const target = { ...repo, release_id: draft.id }
+            const digests = new Map()
             for (const name of files) {
               const data = fs.readFileSync('files/' + name)
               const digest = 'sha256:' + createHash('sha256').update(data).digest('hex')
               const headers = { 'content-type': name.endsWith('.zip') ? 'application/zip' : 'text/plain' }
               const { data: asset } = await github.rest.repos.uploadReleaseAsset({ ...target, name, data, headers })
               if (asset.state !== 'uploaded' || asset.digest !== digest) throw Error('Upload mismatch: ' + name)
+              digests.set(name, digest)
               core.info(name + ' ' + asset.size + ' bytes ' + digest)
             }
             const { data: saved } = await github.rest.repos.getRelease(target)
             if (!saved.draft || saved.published_at || saved.tag_name !== tag ||
-                saved.body.replace(/\r\n/g, '\n').trim() !== body || saved.assets.length !== files.length) {
+                saved.body.replace(/\r\n/g, '\n').trim() !== body || saved.assets.length !== files.length ||
+                !files.every(name => saved.assets.some(a => a.name === name && a.state === 'uploaded' && a.digest === digests.get(name)))) {
               throw Error('Draft verification failed')
             }
-            core.info('Verified draft, changelog and five assets: ' + saved.html_url)
+            await verifyTag()
+            const { data: release } = await github.rest.repos.updateRelease({ ...target, draft: false })
+            if (release.draft || !release.published_at || release.tag_name !== tag) throw Error('Publication verification failed')
+            core.info('Published ' + release.html_url)
