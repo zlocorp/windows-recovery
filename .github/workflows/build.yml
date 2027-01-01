@@ -20,13 +20,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run logic and integration tests
+      - name: Size the runner desktop for the 200% DPI tests
+        shell: powershell
+        run: |
+          Get-DisplayResolution
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Get-DisplayResolution
+
+      - name: Run logic, integration and DPI tests
         if: github.ref_type != 'tag'
         shell: pwsh
         run: |
           ./Test.cmd -Logic -NoPause
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./Test.cmd -Integration -NoPause
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./Test.cmd -Gui -Group Dpi -NoPause
           exit $LASTEXITCODE
 
       - name: Run the full suite and package a candidate

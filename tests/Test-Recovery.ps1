@@ -956,7 +956,8 @@ function Assert-RunShield([bool]$expected) {
 
 function Test-LocalizedPlans([bool]$ru, [int]$dpi) {
     $admin = $false
-    . Initialize-RecoveryWindow -layoutDpi $dpi -workArea (New-Object Drawing.Size 2560,1392)
+    # WinForms caps even hidden windows at the host's maximum tracking size.
+    . Initialize-RecoveryWindow -layoutDpi $dpi -workArea (New-Object Drawing.Size 1920,1040)
     try {
         $form.Show()
         $locale = LocalText 'RU' 'EN'
@@ -1159,9 +1160,9 @@ function Test-MonitorChange([bool]$ru) {
                 Set-WindowLayout $guide 192 ([Drawing.Size]::new(1366,728))
                 Assert-WindowLayout $guide "compact guide $theme $ru"
             } finally { $guide.Dispose() }
-            Set-WindowLayout $form 168 ([Drawing.Size]::new(1280,680))
+            Set-WindowLayout $form 144 ([Drawing.Size]::new(1024,600))
             $form.ScrollControlIntoView($save)
-            Set-WindowLayout $form 168 $large
+            Set-WindowLayout $form 144 $large
             Assert-Check (!$form.AutoScroll -and $detailBox.Visible -and $detailBox.Checked -and $outputBox.Text -eq 'Test report') "same DPI, different monitor size $theme $ru"
             Assert-Check ($elapsed.AccessibilityObject.Name -eq ((LocalText 'Время работы' 'Time taken') + ' 25:01:02') -and
                 $status.AccessibilityObject.Value -match 'Example status' -and $outputBox.AccessibilityObject.Value -match 'Test report' -and
