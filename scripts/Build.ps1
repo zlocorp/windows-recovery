@@ -190,7 +190,8 @@ try {
             throw 'EXE changed during standalone tests. Packaging stopped.'
         }
         $name = "WindowsRecovery-$fullVersion"
-        $folder = New-Item -ItemType Directory -Path ".\release\$name"
+        $outputRoot = if ($env:GITHUB_ACTIONS -eq 'true') { 'release' } else { 'release-local' }
+        $folder = New-Item -ItemType Directory -Path (Join-Path $outputRoot $name)
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $releaseExe = Join-Path $folder.FullName $exe.Name
         $license = Join-Path $folder.FullName 'LICENSE.txt'

@@ -74,7 +74,7 @@ $info | Format-LWSystemInfo -Language ru
 
 Запустите `.\Release.cmd` в интерактивном сеансе Windows. Предварительно запускать `Build.cmd` не нужно. Проверьте, что первый заголовок второго уровня в [CHANGELOG.md](CHANGELOG.md) имеет вид `## X.Y.Z - YYYY-MM-DD`, а версия совпадает с первыми тремя числами в `VERSION`. В рабочей копии Git сборщик проверяет состав коммита и отсутствие изменений в отслеживаемых файлах. В распакованном архиве исходников Git не требуется.
 
-Команда выполняет все четыре набора тестов и оставляет в `release/WindowsRecovery-X.Y.Z.B/` два файла — `WindowsRecovery-X.Y.Z.B.zip` и `WindowsRecovery-X.Y.Z.B.zip.sha256`. В ZIP входят программа, `WindowsRecovery.exe.sha256`, README.txt, CHANGELOG.txt и LICENSE.txt.
+Команда выполняет все четыре набора тестов и оставляет в `release-local/WindowsRecovery-X.Y.Z.B/` два файла — `WindowsRecovery-X.Y.Z.B.zip` и `WindowsRecovery-X.Y.Z.B.zip.sha256`. В GitHub Actions эти файлы попадают в `release/WindowsRecovery-X.Y.Z.B/`. В ZIP входят программа, `WindowsRecovery.exe.sha256`, README.txt, CHANGELOG.txt и LICENSE.txt.
 
 Если для сборки нужен новый файл, разрешите его в [.gitignore](.gitignore) правилом с `!` и добавьте в список `$repository` в [Build.ps1](scripts/Build.ps1).
 
