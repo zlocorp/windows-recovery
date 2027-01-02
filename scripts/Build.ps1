@@ -102,7 +102,7 @@ try {
             'VERSION','src/WindowsRecovery.ico','SystemInfo.cmd',
             'src/WindowsRecovery.ps1','src/SystemInfo.psm1','src/WindowsRecovery.cs','src/WindowsRecovery.manifest','Start.cmd',
             'scripts/Build.ps1','Build.cmd','Release.cmd','Test.cmd','tests/Test-Recovery.ps1',
-            'DEVELOPMENT.md','.gitignore','.gitattributes','.github/workflows/build.yml'
+            'DEVELOPMENT.md','.gitignore','.gitattributes','.github/dependabot.yml','.github/workflows/build.yml'
         )
         $changelog = Get-Content -LiteralPath .\CHANGELOG.md -Encoding UTF8 -Raw
         $headings = @($changelog -split '\r?\n' -match '^##\s')
