@@ -61,11 +61,27 @@ public sealed class RecoveryWindow : Form
 
 internal static class WindowsRecovery
 {
+    private static bool UseRussian()
+    {
+        try
+        {
+            var languages = Microsoft.Win32.Registry.GetValue(
+                @"HKEY_CURRENT_USER\Control Panel\Desktop", "PreferredUILanguages", null) as string[];
+            if (languages != null && languages.Length > 0 && !String.IsNullOrWhiteSpace(languages[0]))
+                return languages[0].Equals("ru", StringComparison.OrdinalIgnoreCase)
+                    || languages[0].StartsWith("ru-", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (System.Security.SecurityException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (IOException) { }
+        return System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
         var assembly = Assembly.GetExecutingAssembly();
-        bool russian = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
+        bool russian = UseRussian();
         string stage = russian ? "загрузка PowerShell" : "loading PowerShell";
         try
         {
@@ -104,12 +120,18 @@ internal static class WindowsRecovery
             switch (message)
             {
                 case "Windows Recovery could not start this operation. Open the app and choose an operation from the list.":
+                    if (russian) message = "Не удалось запустить операцию. Откройте Windows Recovery и выберите операцию из списка.";
+                    break;
                 case "Check the WIM file path and image index, then try again.":
+                    if (russian) message = "Проверьте путь к WIM и индекс образа, затем повторите попытку.";
+                    break;
                 case "Операция недоступна.":
                 case "This operation is unavailable on this PC.":
                 case "Неверные или неполные параметры WIM.":
                 case "Invalid or missing WIM arguments.":
+                    break;
                 case "You need administrator rights to run this operation.":
+                    if (russian) message = "Для этой операции нужны права администратора.";
                     break;
                 default:
                     message = String.Format("{0} | {1} | EXE | {2} | {3:s}",

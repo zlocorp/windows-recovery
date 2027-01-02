@@ -13,7 +13,7 @@ function Test-RussianUI([string[]]$languages, $fallback) {
     $language -match '^ru(?:-|$)'
 }
 function Initialize-RecoveryHost {
-    $uiLanguages = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Control Panel\Desktop', 'PreferredUILanguages', $null)
+    $uiLanguages = try { [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Control Panel\Desktop', 'PreferredUILanguages', $null) } catch { $null }
     $ru = Test-RussianUI $uiLanguages $PSUICulture
     $drive = [IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd('\')
     $windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -177,7 +177,7 @@ function Get-PlanHelp {
         $parts += LocalText 'Для запуска SFC нужен код 0 от DISM. При явной ошибке, потере вывода или запросе перезагрузки программа остановится после первого шага.' 'SFC requires DISM exit code 0. An explicit error, lost output or a restart request stops the process after step 1.'
     }
     if ($steps -match '^(sfc|dism)\.exe ') {
-        $parts += LocalText 'Перед запуском проверяем путь службы TrustedInstaller. На 100 % дождитесь выхода команды и чтения обоих потоков.' 'The TrustedInstaller path is checked before launch. At 100%, wait for exit and both output streams.'
+        $parts += LocalText 'Проверяем путь службы TrustedInstaller. Перед изменениями показываем состояние службы и свободное место на диске Windows. На 100 % дождитесь выхода команды и чтения обоих потоков.' 'We check the TrustedInstaller path. Before making changes, we show the service status and free space on the Windows drive. At 100%, wait for exit and both output streams.'
     }
     if ($plan.Id -eq 'diagnose') {
         $parts += LocalText 'Если обе проверки чистые, откройте «Просмотр журнала надёжности системы» (perfmon /rel). Для поиска конфликта приложений см. инструкцию Microsoft «Выполнение чистой загрузки в Windows». Запишите исходные настройки служб и автозапуска, после проверки верните прежние настройки и перезагрузите Windows.' 'If both checks are clean, open Reliability Monitor (perfmon /rel). For app conflicts see Microsoft Support, “How to perform a clean boot in Windows”. Record the original service and startup settings, restore them after the test and restart Windows.'
@@ -198,7 +198,12 @@ function Get-DismAdvice($command, $hex) {
         return (LocalText 'Проверьте доступ к WIM, индекс и совместимость образа. Windows Update отключён для этой операции.' 'Check WIM access, index and compatibility. DISM cannot use Windows Update for this operation.')
     }
     # Match both Win32 errors and their HRESULT_FROM_WIN32 equivalents.
-    switch ($hex -replace '^0x800700','0x000000') {
+    switch ($hex -replace '^0x8007(?=[0-9a-f]{4}$)','0x0000') {
+        '0x00000015' { LocalText 'Устройство не готово. Проверьте доступность источника и диска.' 'The device is not ready. Check that the source and drive are available.' }
+        '0x00000032' { LocalText 'Операция не поддерживается. Сверьте команду с версией Windows.' 'This operation is not supported. Check the command against your Windows version.' }
+        '0x000004C7' { LocalText 'Операция DISM отменена.' 'The DISM operation was cancelled.' }
+        '0x00000570' { LocalText 'Файл или папка повреждены и не читаются. Подробности в журнале DISM.' 'A file or directory is corrupted and unreadable. See the DISM log for details.' }
+        '0x000005B4' { LocalText 'Истекло время ожидания операции DISM.' 'The DISM operation timed out.' }
         '0x00000070' { LocalText 'Недостаточно места. Проверьте свободное место на дисках.' 'Not enough disk space. Check free space on your drives.' }
         '0x00000020' { LocalText 'Файл занят другим процессом. Повторите попытку позже.' 'A file is in use by another process. Try again later.' }
         '0x00000005' { LocalText 'DISM отказано в доступе. Проверьте права по журналу.' 'Access denied to DISM. Check the log for the affected resource.' }
@@ -211,7 +216,7 @@ function Get-DismAdvice($command, $hex) {
         }
         '0x800F0906' { LocalText 'Не удалось загрузить файлы. Проверьте источник и доступ к Windows Update.' 'Download failed. Check the source and whether Windows Update is allowed.' }
         '0x800F0831' { LocalText 'Ошибка хранилища компонентов. Проверьте в CBS.log, нет ли сведений об отсутствующем пакете.' 'Component store error. Check CBS.log for missing packages.' }
-        '0x80073712' { LocalText 'Нарушена целостность хранилища компонентов. Проверьте CBS.log.' 'Component store inconsistency. Check CBS.log.' }
+        '0x00003712' { LocalText 'Нарушена целостность хранилища компонентов. Проверьте CBS.log.' 'Component store inconsistency. Check CBS.log.' }
         '0x800F0922' { LocalText 'Возможны разные причины. Сверьте DISM.log и CBS.log за время операции.' 'Several causes are possible. Check DISM.log and CBS.log for this step.' }
     }
 }
@@ -1211,24 +1216,39 @@ function Get-HardwareData {
             $data.UpdateFailures = @()
             foreach ($entry in $history) {
                 try {
-                    if ($entry.Operation -ne 1) { continue }
-                    $identity = try { $entry.UpdateIdentity } catch { $data.UpdatePartial = $true; $null }
-                    $key = if ($identity.UpdateID -and $null -ne $identity.RevisionNumber) { "$($identity.UpdateID)/$($identity.RevisionNumber)" }
+                    $operation = $entry.Operation
+                    if ($null -eq $operation) { $data.UpdatePartial = $true; continue }
+                    if ($operation -ne 1) { continue }
+                    $key = $null
+                    try {
+                        $identity = $entry.UpdateIdentity
+                        $id = $identity.UpdateID
+                        $revision = $identity.RevisionNumber
+                        if ($id -and $null -ne $revision) { $key = "$id/$revision" }
+                    } catch { $data.UpdatePartial = $true }
                     $latest = !$key -or !$seen[$key]
                     if ($key) { $seen[$key] = $true }
-                    if ($entry.ResultCode -eq 2 -and !$foundSuccess) {
+                    $result = $entry.ResultCode
+                    if ($null -eq $result) { $data.UpdatePartial = $true; continue }
+                    if ($result -eq 2 -and !$foundSuccess) {
                         $foundSuccess = $true
-                        if ($entry.Date -is [datetime]) { $data.LastUpdate = $entry.Date }
+                        $date = $entry.Date
+                        if ($date -is [datetime]) { $data.LastUpdate = $date }
                         else { $data.UpdatePartial = $true }
                     }
-                    if (!$detailed -or !$latest -or $entry.ResultCode -ne 4 -or $data.UpdateFailures.Count -ge 5) { continue }
+                    if (!$detailed -or !$latest -or $result -ne 4 -or $data.UpdateFailures.Count -ge 5) { continue }
                     $failure = @{}
                     $data.UpdateFailures += $failure
-                    try { if ($entry.Date -is [datetime]) { $failure.Date = $entry.Date } }
+                    try { $date = $entry.Date; if ($date -is [datetime]) { $failure.Date = $date } }
                     catch { $data.UpdatePartial = $true }
-                    try { if ($entry.Title -match '\bKB[0-9]+\b') { $failure.KB = $matches[0] } }
+                    try {
+                        $title = $entry.Title
+                        if (!$title) { $data.UpdatePartial = $true }
+                        elseif ($title -match '\bKB[0-9]+\b') { $failure.KB = $matches[0] }
+                    }
                     catch { $data.UpdatePartial = $true }
-                    if ($null -ne $entry.HResult) { $failure.Code = '0x{0:X8}' -f [int]$entry.HResult }
+                    $hr = $entry.HResult
+                    if (![string]::IsNullOrWhiteSpace($hr)) { $failure.Code = '0x{0:X8}' -f [int]$hr }
                     if (!$failure.Date -or !$failure.Code -or !$key) { $data.UpdatePartial = $true }
                 } catch { $data.UpdatePartial = $true }
             }
@@ -1558,6 +1578,7 @@ function Complete-SystemInfo($data) {
     }
     $limitations = @(
         if ($data.Interrupted) { $data.Interrupted }
+        if ($data.UpdatePartial) { LocalText 'Доступна только часть истории обновлений.' 'Only part of the update history is available.' }
         if ($data.Sources -and (!$blocks -or ($data.Sources.Values -match '^(Denied|Unavailable|Failed)$'))) {
             LocalText 'См. раздел «Источники».' 'See Sources for unavailable data.'
         }
@@ -1569,6 +1590,7 @@ function Complete-SystemInfo($data) {
             LocalText 'Нет основных сведений об оборудовании.' 'Core hardware details are missing.'
         }
     )
+    if ($isHealth -and $data.UpdateRestart) { $run.Restart = $true }
     if ($run.Copy) {
         Set-SupportInventory $run.Copy $data
         $run.Copy.Incomplete = [bool]$limitations -or !$blocks
@@ -1603,6 +1625,7 @@ function Set-OutputLoss($stream) {
 function Set-ReportLink($path, $label, [switch]$Manual) {
     if (!$logLink) { return }
     $logLink.Tag = $path
+    $logLink.TabStop = [bool]$path
     if ($path) {
         $folder = if ([IO.Path]::GetDirectoryName($path) -eq $logFolders[1]) { '%LOCALAPPDATA%\LWGAME\WindowsRecovery\logs' } else { 'logs' }
         $caption = if ($Manual) { [IO.Path]::GetFileName($path) } else { "$folder\$([IO.Path]::GetFileName($path))" }
@@ -1611,6 +1634,7 @@ function Set-ReportLink($path, $label, [switch]$Manual) {
         if ($caption.Length -gt 48) { $caption = $caption.Substring(0,20) + '...' + $caption.Substring($caption.Length-25) }
         $logLink.Text = "$open   $label   $caption"
         $logLink.LinkArea = [Windows.Forms.LinkArea]::new(0, $open.Length)
+        $logLink.Links[0].LinkData = $logLink.Text
         $logLink.AccessibleName = "$open   $label   $([IO.Path]::GetFileName($path))"
     }
     $status.Design.H = if ($path) { 40 } else { 72 }
@@ -1679,6 +1703,17 @@ function Exit-Servicing {
     if ($run.WimFile) { $run.WimFile.Dispose(); $run.WimFile = $null }
 }
 
+function Show-CompletionNotice($text) {
+    if (!$run.Notification) {
+        $run.Notification = [Windows.Forms.NotifyIcon]::new()
+        $run.Notification.Icon = $form.Icon
+        $run.Notification.Add_BalloonTipClicked({ $form.WindowState = 'Normal'; $form.Activate() })
+    }
+    $run.Notification.Visible = $true
+    $run.Notification.ShowBalloonTip(8000, $appName, $text, 'Info')
+    $run.NotificationTime = [Diagnostics.Stopwatch]::StartNew()
+}
+
 function Complete-Recovery($message) {
     if ($run.Process) {
         Set-OutputLoss
@@ -1701,8 +1736,9 @@ function Complete-Recovery($message) {
     if ($run.Operation -and !$run.ReportKind -and $run.Outcome -and !$run.OutputLost -and
         (($run.Index -eq $run.Steps.Count -and !$run.Stop) -or $run.Outcome -in 'source','restart')) {
         if ($run.Operation -in 'repair','restore','sfc') {
-            $run.Restart = Get-UpdateRestart
-            $notice = Get-RestartNotice $run.Restart
+            $restartInfo = Get-RestartInfo
+            $run.Restart = if ($run.Outcome -eq 'restart') { $true } else { $restartInfo.Required }
+            $notice = $restartInfo.Text
             $message += "`r`n$notice"
             if ($run.Outcome -ne 'restart') { $status.Text += "`r`n$notice" }
         }
@@ -1742,6 +1778,14 @@ function Complete-Recovery($message) {
             $run.Copy.Ready = $true
         }
         $run.Operation = $null
+        if ($form.WindowState -eq 'Minimized') {
+            $text = LocalText 'Работа завершена. Откройте окно, чтобы посмотреть результат.' 'Finished. Open the window to see the result.'
+            if ($run.Restart -or $run.Outcome -eq 'restart') {
+                $text = LocalText 'Работа завершена. Windows запрашивает перезагрузку. Проверьте отчёт.' 'Finished. Windows requests a restart. Check the report.'
+            }
+            try { Show-CompletionNotice $text }
+            catch { if ($run.Notification) { $run.Notification.Dispose(); $run.Notification = $null } }
+        }
     }
     $start.Enabled = $choice.SelectedIndex -ge 0
     $detailBox.Enabled = $choice.Enabled = $true
@@ -1876,7 +1920,8 @@ function Update-Recovery {
     }
     if ($command -match '/StartComponentCleanup\b') {
         $after = Get-VolumeSample
-        $pending = if ($code -eq 3010) { $true } else { Get-UpdateRestart }
+        $pending = if ($code -in 3010,3017,3018) { $true } else { (Get-RestartInfo).Required }
+        $run.Restart = $pending
         $outputBox.AppendText(((Get-SpaceChange $run.BeforeCleanup $after $pending) -join "`r`n") + "`r`n")
     } elseif ($command -match '/AnalyzeComponentStore\b') {
         $sizes = Get-StoreSizes $text
@@ -2194,6 +2239,7 @@ function Update-Selection {
         LocalText 'Только проверка. Повреждённые файлы останутся без изменений.' 'This check leaves your files unchanged.'
     }
     $source.Enabled = $canRestore -and $choice.Enabled
+    $warning = LocalText 'Возможны изменения Windows.' 'Windows may be modified.'
     $indexBox.Enabled = $source.Enabled -and [bool]$source.Tag
     $indexLabel.Enabled = $indexBox.Enabled
     if ($source.Tag) {
@@ -2202,11 +2248,13 @@ function Update-Selection {
             $index = LocalText 'индекс' 'index'
             $preview.Text = "DISM /RestoreHealth | WIM, $index $($indexBox.Value) | /LimitAccess"
             if ($selected.Count -gt 1) { $preview.Text += [Environment]::NewLine + $selected[1] }
-            $sourceInfo.Text = (LocalText 'Без Windows Update' 'No Windows Update') + " | $($source.Tag)"
+            $name = [IO.Path]::GetFileName($source.Tag)
+            if ($name.Length -gt 20) { $name = $name.Substring(0,8) + '...' + $name.Substring($name.Length-9) }
+            $sourceInfo.Text = "$warning $name`r`n" + (LocalText 'Без Windows Update' 'No Windows Update') + " | $($source.Tag)"
         }
     } else {
         $source.Text = LocalText 'Выбрать WIM...' 'Choose WIM...'
-        $sourceInfo.Text = LocalText 'Системный источник. Доступ к Windows Update зависит от политик.' 'System source. Windows Update access depends on policy.'
+        $sourceInfo.Text = "$warning`r`n" + (LocalText 'Системный источник. Доступ зависит от политик.' 'System source. Access depends on Windows policies.')
     }
 }
 
@@ -2442,9 +2490,32 @@ function Confirm-ReportReplacement {
     }
 }
 
-function Confirm-RecoverySteps($steps) {
+function Get-ServicingInfo {
+    $service = try {
+        Get-CimInstance -ClassName Win32_Service -Filter "Name='TrustedInstaller'" -Property StartMode,State -OperationTimeoutSec 3 -ErrorAction Stop
+    } catch { $null }
+    $mode = if ($service.StartMode -eq 'Disabled') {
+        LocalText 'служба отключена. Восстановление может не выполниться.' 'service disabled. Repair may fail.'
+    } elseif ($service.State -eq 'Running') {
+        LocalText 'служба работает.' 'service running.'
+    } elseif ($service.State -eq 'Stopped' -and $service.StartMode -eq 'Manual') {
+        LocalText 'служба остановлена, запускается по требованию.' 'service stopped, starts on demand.'
+    } elseif ($service.State -eq 'Stopped') {
+        LocalText 'служба остановлена.' 'service stopped.'
+    } else { LocalText 'состояние службы неизвестно.' 'service status unknown.' }
+    $unit = LocalText 'ГиБ' 'GiB'
+    $volume = Get-VolumeSample
+    $free = if ($volume -and $null -ne $volume.Bytes -and $volume.Bytes -ge 0) {
+        (LocalText "На диске Windows ($drive) свободно " "Free on the Windows drive ($drive) ") + (Format-Space $volume.Bytes)
+    } else { LocalText "Свободное место на $drive неизвестно." "Free space on $drive is unknown." }
+    $pathCheck = LocalText 'Путь TrustedInstaller проверен' 'TrustedInstaller path verified'
+    "$pathCheck | $mode`r`n$free"
+}
+
+function Confirm-RecoverySteps($steps, $serviceInfo) {
     $list = $steps -join "`r`n"
     $message = LocalText 'Операция может изменить систему. Продолжить?' 'This may make changes to Windows. Do you want to continue?'
+    if ($serviceInfo) { $message += "`r`n`r`n$serviceInfo" }
     if ($list -match '/StartComponentCleanup') { $message = "$(Get-CleanupNotice)`r`n`r`n$message" }
     if ($list -match 'LimitAccess') {
         $message += "`r`n$($sourceInfo.Tag.Description)"
@@ -2505,6 +2576,25 @@ function Get-ServicingBlock($command, [switch]$BeforeElevation) {
 function Get-UpdateRestart {
     try { (New-Object -ComObject Microsoft.Update.SystemInfo -ErrorAction Stop).RebootRequired }
     catch { $null }
+}
+
+function Get-CbsRestart {
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+        if (!$key) { return $false }
+        $key.Dispose()
+        $true
+    } catch { $null }
+}
+
+function Get-RestartInfo {
+    $update = Get-UpdateRestart
+    $cbs = Get-CbsRestart
+    $required = if ($update -or $cbs) { $true } elseif ($null -ne $update -and $null -ne $cbs) { $false }
+    $note = if ($null -eq $cbs) { LocalText 'CBS: статус неизвестен.' 'CBS: status unknown.' }
+        elseif ($cbs) { LocalText 'CBS: ожидается перезагрузка.' 'CBS: restart pending.' }
+        else { LocalText 'CBS: нет отметки о перезагрузке.' 'CBS: no pending restart flag.' }
+    @{ Required=$required; Text="$(Get-RestartNotice $update) $note" }
 }
 
 function Get-RestartNotice($required) {
@@ -2640,12 +2730,16 @@ function Start-Selection {
         }
         return
     }
-    if ((Test-NeedsConfirmation $steps) -and !(Confirm-RecoverySteps $steps)) { return }
-    if (!(Confirm-ReportReplacement)) { return }
     if ($steps.Count) {
         $blocked = Get-ServicingBlock $steps[0]
         if ($blocked) { $status.Text = $blocked; return }
     }
+    $serviceInfo = $null
+    if (Test-NeedsConfirmation $steps) {
+        if ($steps[0] -match '^(dism|sfc)\.exe ') { $serviceInfo = Get-ServicingInfo }
+        if (!(Confirm-RecoverySteps $steps $serviceInfo)) { return }
+    }
+    if (!(Confirm-ReportReplacement)) { return }
     if ($steps.Count -and !(Enter-Servicing)) {
         $status.Text = LocalText 'Уже идёт обслуживание Windows. Дождитесь его завершения и повторите запуск.' 'Windows servicing is already in progress. Wait for it to finish and try again.'
         return
@@ -2662,10 +2756,12 @@ function Start-Selection {
             return
         }
     }
-    $run.Restart = if ($steps[0] -match '^(sfc|dism)\.exe ') { Get-UpdateRestart }
+    $restartInfo = if ($steps[0] -match '^(sfc|dism)\.exe ') { Get-RestartInfo }
+    $run.Restart = $restartInfo.Required
     $run.Control = $id -eq $run.Action.Target -and $id -in 'diagnose','verify' -and !$run.Restart
     $previous = $run.LastResult
     $run.Copy = @{ Id=$id; Steps=@() }
+    if ($run.Notification) { $run.Notification.Dispose(); $run.Notification = $null }
     $run.LastId = $id
     $run.LastTitle = $choice.Text
     $run.Outcome = $run.FirstState = $run.Action = $null
@@ -2695,7 +2791,8 @@ function Start-Selection {
             $outputBox.AppendText((LocalText 'Предыдущее восстановление' 'Previous repair') + "`r`n$previous`r`n`r`n" + (LocalText 'Контроль без исправлений' 'Verification without repairs') + "`r`n")
         }
         if ($steps[0] -match '^(sfc|dism)\.exe ') {
-            $outputBox.AppendText((Get-RestartNotice $run.Restart) + "`r`n")
+            if ($serviceInfo) { $outputBox.AppendText("$serviceInfo`r`n") }
+            $outputBox.AppendText($restartInfo.Text + "`r`n")
         }
         $notice = Get-SourceNotice $steps[0]
         if ($notice) { $outputBox.AppendText("$notice`r`n") }
@@ -3218,6 +3315,8 @@ public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wPara
     $logLink.UseMnemonic = $false
     $logLink.Add_LinkClicked({
         $path = $this.Tag
+        if (!$path) { return }
+        $this.Text = $this.Links[0].LinkData
         $folder = [IO.Path]::GetDirectoryName($path)
         if (![IO.Directory]::Exists($folder)) {
             $this.Text = LocalText 'Открыть папку с отчётом   Папка недоступна.' 'Open report folder   Folder unavailable.'
@@ -3227,7 +3326,7 @@ public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wPara
             $this.Text = LocalText 'Открыть папку с отчётом   Файл недоступен. Открываем папку.' 'Open report folder   File unavailable. Opening the folder.'
             '"{0}"' -f $folder
         }
-        try { Start-Process -FilePath (Join-Path $env:windir 'explorer.exe') -ArgumentList $arguments }
+        try { Start-Process -FilePath (Join-Path $env:windir 'explorer.exe') -ArgumentList $arguments -ErrorAction Stop }
         catch { $this.Text = LocalText 'Открыть папку с отчётом   Проводник не открыл папку.' 'Open report folder   Explorer could not open the folder.' }
     })
     if ($build -lt 9200) {
@@ -3370,6 +3469,18 @@ function Get-StartupPlan($options) {
     $selected[0]
 }
 
+function Update-WindowSignal {
+    if ($run.Notification -and ($form.WindowState -ne 'Minimized' -or $run.NotificationTime.Elapsed.TotalSeconds -ge 30)) {
+        $run.Notification.Dispose()
+        $run.Notification = $null
+    }
+    if ($run.Elevating) { Update-Elevation }
+    elseif ($windowSignal.WaitOne(0)) {
+        if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+        $form.Activate()
+    }
+}
+
 function Open-WindowSignal($name, $handoff) {
     # The elevated process keeps the session signal alive when the first form closes.
     $created = $false
@@ -3396,13 +3507,7 @@ try {
     . Initialize-RecoveryWindow
     $windowTimer = [Windows.Forms.Timer]::new()
     $windowTimer.Interval = 200
-    $windowTimer.Add_Tick({
-        if ($run.Elevating) { Update-Elevation }
-        elseif ($windowSignal.WaitOne(0)) {
-            if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
-            $form.Activate()
-        }
-    })
+    $windowTimer.Add_Tick({ Update-WindowSignal })
     $windowTimer.Start()
     if ($PSBoundParameters.Count -or $args.Count) {
         if ($args.Count) { throw 'Unexpected arguments.' }
@@ -3425,6 +3530,7 @@ try {
     [void][Windows.Forms.MessageBox]::Show($issue, 'LWGAME Windows Recovery', 'OK', 'Error')
 } finally {
     if ($windowTimer) { $windowTimer.Dispose() }
+    if ($run.Notification) { $run.Notification.Dispose() }
     if ($run.Elevating) { $run.Elevating.Dispose() }
     if ($windowSignal) { $windowSignal.Dispose() }
     if ($timer) { $timer.Dispose() }

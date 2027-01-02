@@ -38,6 +38,8 @@ $serviceLockName = 'Local\WR-Test-' + [guid]::NewGuid()
 function Test-ExternalServicing { $false }
 function Get-InstallerState { 'Ready' }
 function Get-UpdateRestart { $false }
+function Get-CbsRestart { $false }
+function Get-CimInstance { throw 'Unexpected system query' }
 function Start-ElevatedPlan { throw 'Unexpected elevation' }
 
 function Assert-Check($condition, $name) {
@@ -208,7 +210,7 @@ if ($TestExe) {
             $duplicate.Dispose()
         }
     } finally { $signal.Dispose() }
-    foreach ($suffix in 'plain','Проверка [1] & !','read-only','invalid task','incomplete WIM') {
+    foreach ($suffix in 'plain','Проверка [1] & !','read-only','invalid task','incomplete WIM','invalid WIM flags') {
         $base = if ($suffix -eq 'plain') { [IO.Path]::GetTempPath() } else { $repoRoot }
         $folder = [IO.Path]::Combine($base, ([guid]::NewGuid().ToString() + $suffix))
         $exe = [IO.Path]::Combine($folder, 'WindowsRecovery.exe')
@@ -219,14 +221,18 @@ if ($TestExe) {
             $options = @{}
             $text = ''
             $button = LocalText 'Запустить' 'Run'
-            $invalid = $suffix -in 'invalid task','incomplete WIM'
+            $invalid = $suffix -in 'invalid task','incomplete WIM','invalid WIM flags'
             if ($invalid) {
                 $options.ArgumentList = '-Task missing_test_task'
                 $text = LocalText 'Операция недоступна.' 'This operation is unavailable on this PC.'
                 $button = ''
+                if ($suffix -eq 'invalid WIM flags') {
+                    $options.ArgumentList = '-Task missing_test_task -Wrong unused -WimIndex 1 -WimStamp unused'
+                    $text = LocalText 'Проверьте путь к WIM и индекс образа, затем повторите попытку.' 'Check the WIM file path and image index, then try again.'
+                }
                 if ($suffix -eq 'incomplete WIM') {
                     $options.ArgumentList = '-Task missing_test_task -WimPath "C:\Test Image.wim" -WimIndex 1'
-                    $text = 'Windows Recovery could not start this operation. Open the app and choose an operation from the list.'
+                    $text = LocalText 'Не удалось запустить операцию. Откройте Windows Recovery и выберите операцию из списка.' 'Windows Recovery could not start this operation. Open the app and choose an operation from the list.'
                 }
             }
             $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -1021,9 +1027,13 @@ function Test-LocalizedPlans([bool]$ru, [int]$dpi) {
             }
             Assert-WindowLayout $form $case
             if ($source.Visible) {
+                $warning = LocalText 'Возможны изменения Windows' 'Windows may be modified'
+                Assert-Check ($sourceInfo.Text -match $warning -and $sourceInfo.Text -match 'Системный источник|System source') "$case default source and warning"
                 $source.Tag = 'C:\' + ('long path\' * 18) + 'install.wim'
                 $indexBox.Value = 65535
                 Assert-WindowLayout $form "$case WIM"
+                Assert-Check ($sourceInfo.Lines[0] -match $warning -and $sourceInfo.Lines[0].EndsWith('install.wim') -and
+                    $sourceInfo.GetPositionFromCharIndex($sourceInfo.Text.IndexOf('install.wim')).Y -lt $sourceInfo.ClientSize.Height) "$case visible WIM and warning"
                 if (!$sourceInfo.Text.Contains($source.Tag) -or !(Get-PlanHelp).Contains($source.Tag)) { throw "$case - lost WIM path" }
                 $source.PerformClick()
             }
@@ -1320,6 +1330,16 @@ function Test-WimComparison([bool]$ru) {
             }
         } finally { $picker.Dispose() }
     }
+    $other = $os.Clone()
+    $other.LANGUAGES = @{LANGUAGE='de-DE'}
+    $other.VERSION = @{MAJOR=10;BUILD=26100;SPBUILD=30}
+    $picker = New-WimDialog @{9=@{NAME='Pro';WINDOWS=$other};2=@{NAME='Pro';WINDOWS=$os}}
+    try {
+        $list = $picker.Controls['Images']
+        $list.SelectedIndex = 1
+        Assert-Check ($list.Items[0].Text -match '26100.20.*ru-RU' -and $list.SelectedItem.Index -eq 9 -and
+            $list.SelectedItem.Text -match '26100.30.*de-DE') "identical WIM labels keep revision, language and real index $ru"
+    } finally { $picker.Dispose() }
     $os.LANGUAGES.LANGUAGE = 'ru-RU'
     $os.VERSION.SPBUILD = 19
     $os.VERSION.BUILD = 19045
@@ -1573,7 +1593,7 @@ function Test-PlanBoundaries([bool]$unsaved) {
     $source = @{}
     $choice.Enabled = $start.Enabled = $true
     function Start-RecoveryStep { throw 'Unexpected servicing command' }
-    function Confirm-RecoverySteps($steps) { $run.Confirmed = $steps; $false }
+    function Confirm-RecoverySteps($steps,$serviceInfo) { $run.Confirmed = $steps; $run.Preflight = $serviceInfo; $false }
     $admin = $true
     $outputBox.Text = 'Previous report'
     $run.Unsaved = $unsaved
@@ -1583,6 +1603,7 @@ function Test-PlanBoundaries([bool]$unsaved) {
         $run.Confirmed = $null
         $plan = $plans[$choice.SelectedIndex]
         Start-Selection
+        Assert-Check (($id -eq 'disk' -and !$run.Preflight) -or ($id -ne 'disk' -and $run.Preflight -match '(?s)TrustedInstaller.*R:')) "confirmation uses Windows volume only for servicing $id"
         Assert-Check ($start.Enabled -and $run.Confirmed -and ($run.Confirmed -join ',') -ceq ($plan.Steps -join ',') -and
             !$timer.Enabled -and !$run.Operation -and $run.Unsaved -eq $unsaved -and
             $outputBox.Text -ceq 'Previous report') "reject $id before replacing report unsaved=$unsaved"
@@ -1895,6 +1916,27 @@ function Test-ServicingGuard {
 }
 
 function Test-NextSteps([bool]$ru) {
+    function Get-UpdateRestart { $wua }
+    function Get-CbsRestart { $pending }
+    foreach ($wua in $true,$false,$null) {
+        foreach ($pending in $true,$false,$null) {
+            $info = Get-RestartInfo
+            $expected = if ($true -in $wua,$pending) { $true } elseif ($null -notin $wua,$pending) { $false }
+            Assert-Check ($info.Required -eq $expected -and $info.Text -match 'Windows Update.*CBS') "independent restart sources $wua/$pending $ru"
+        }
+    }
+    function Get-CimInstance($ClassName,$Filter) {
+        if ($Filter -ne "Name='TrustedInstaller'") { throw 'unexpected service' }
+        if (!$sampleMode) { throw 'Denied' }
+        @{StartMode=$sampleMode;State='Stopped'}
+    }
+    function Get-VolumeSample { if ($sampleMode) { @{ Bytes=2GB } } }
+    $sampleMode = 'Manual'
+    Assert-Check ((Get-ServicingInfo) -match '(?s)(по требованию|on demand).*C:.*2 (ГиБ|GiB)') "stopped on demand and free space $ru"
+    $sampleMode = 'Disabled'
+    Assert-Check ((Get-ServicingInfo) -match 'отключена|disabled') "disabled service $ru"
+    $sampleMode = $null
+    Assert-Check ((Get-ServicingInfo) -match '(?s)(неизвестно|unknown).*C:.*(неизвестно|unknown)') "unavailable service and volume $ru"
     $scan = $modern[0].Steps[0]
     $restore = $modern[1].Steps[0]
     foreach ($line in 'Метаданные компонентов повреждены.', 'Component metadata is corrupt.') {
@@ -2011,16 +2053,18 @@ function Test-GuidedResult([bool]$ru) {
 
 function Test-AdminSession {
     $admin = $true
-    $Task = 'diagnose'
+    $Task = ''
     $run = @{}
     $caption = $start.Text
     function Start-Process { throw 'Unexpected elevation' }
     function Start-RecoveryStep { $run.Launched = $run.Operation }
     function Save-RecoveryLog { 'mock.txt' }
     foreach ($id in 'diagnose','analyze','verify') {
+        if ($id -eq 'analyze') { $Task = 'diagnose' }
         $choice.SelectedIndex = [array]::IndexOf($plans.Id, $id)
         $run.Stop = $true
         Start-Selection
+        Assert-Check (!$run.Elevating -and !$form.IsDisposed -and $form.Enabled) "already elevated without task or UAC stays in same window $id"
         Assert-Check ($run.Launched -eq $id -and !$choice.Enabled -and $timer.Enabled -and !$run.Stop -and
             $run.ServiceLock -and $run.Clock.IsRunning) "elevated operation $id starts locked with a new timer"
         Complete-Recovery 'Test result'
@@ -2374,6 +2418,7 @@ function Test-ReportLinks {
     Assert-Check ($outputBox.Text -eq 'Existing report') 'only the initial hint can be replaced'
     $launch = @{}
     function Start-Process($FilePath, $ArgumentList, $Verb) {
+        if ($launch.Deny) { throw 'Explorer blocked' }
         $launch.Program = $FilePath
         $launch.Arguments = $ArgumentList
         $launch.Verb = $Verb
@@ -2407,7 +2452,17 @@ function Test-ReportLinks {
             $outputBox.Text = 'Example'
             Complete-SystemInfo @{ DeviceProblems=@{PNPClass='Example';ConfigManagerErrorCode=28} }
             $launch.Clear()
+            $launch.Deny = $true
+            $result = $status.Text
+            $linkText = $logLink.Text
+            $form.ActiveControl = $status
+            [void]$form.SelectNextControl($status,$true,$true,$true,$true)
+            Assert-Check ($form.ActiveControl -eq $logLink -and $logLink.TabStop) 'report folder reachable via Tab'
             ([Windows.Forms.IButtonControl]$logLink).PerformClick()
+            Assert-Check ($logLink.Text -match 'Проводник|Explorer' -and $status.Text -eq $result -and $save.Enabled) 'Explorer refusal keeps result and export'
+            $launch.Clear()
+            ([Windows.Forms.IButtonControl]$logLink).PerformClick()
+            Assert-Check ($logLink.Text -eq $linkText) 'retry restores file label'
             Assert-Check ($launch.Program -eq (Join-Path $env:windir 'explorer.exe') -and !$launch.Verb -and
                 $launch.Arguments -eq ('/select,"{0}"' -f $run.LogPath) -and $logLink.Text -notmatch 'PRIVATE' -and
                 $logLink.Text.Contains('%LOCALAPPDATA%') -eq $fallback) "select exact automatic report fallback=$fallback"
@@ -2500,6 +2555,21 @@ function Get-SampleHardware($case) {
             Add-Member -InputObject $session ScriptMethod CreateUpdateSearcher { $this }
             Add-Member -InputObject $session ScriptMethod GetTotalHistoryCount { if ($case -eq 'history') { 101 } elseif ($case -eq 'updates') { 8 } else { 3 } }
             Add-Member -InputObject $session ScriptMethod QueryHistory {
+                if ($case -eq 'bad-properties') {
+                    $date = [datetime]'2026-01-01'
+                    $unknown = [pscustomobject]@{UpdateID='PRIVATE'}
+                    Add-Member -InputObject $unknown ScriptProperty RevisionNumber { throw 'PRIVATE' }
+                    @{Operation=1; ResultCode=4; UpdateIdentity=$unknown; Title='KB501'; Date=$date; HResult=-1}
+                    $entry = [pscustomobject]@{Operation=1; ResultCode=4; Title='KB501'; Date=$date; UpdateIdentity=@{UpdateID='B';RevisionNumber=1}}
+                    Add-Member -InputObject $entry ScriptProperty HResult { throw 'PRIVATE' }
+                    $entry
+                    @{Operation=1; ResultCode=4; UpdateIdentity=@{UpdateID='B';RevisionNumber=2}; Date=$date; HResult=7}
+                    @{Operation=1; ResultCode=4; UpdateIdentity=@{UpdateID='B';RevisionNumber=1}; Title='KBOLD'; Date=$date; HResult=8}
+                    @{Operation=1; ResultCode=4; Title='KB503'; HResult=9}
+                    @{Operation=1; ResultCode=4; Title='KB504'; Date=$date; HResult=''}
+                    @{Operation=1; ResultCode=4; Title='KB505'; Date=$date; HResult=10}
+                    return
+                }
                 if ($case -eq 'partial-update') {
                     $date = [datetime]'2026-02-04'
                     @{ Operation=1; ResultCode=4; Title='KB101'; Date=$date; HResult=-1 }
@@ -2545,7 +2615,7 @@ function Get-SampleHardware($case) {
         $p
     }
     if ($case -like 'memory-*' -or $case -like 'recovery-*') { return Get-HardwareData $true @{} $true $true $system }
-    if ($case -in 'updates','superseded','partial-update') { return Get-HardwareData $false @{} $true $true $system }
+    if ($case -in 'updates','superseded','partial-update','bad-properties') { return Get-HardwareData $false @{} $true $true $system }
     # Limit inventory to the providers under test. No screens, battery or firmware.
     $sample = @{}
     Read-LWInventory $sample $false $false $true @('Windows','Processor','Network','Motherboard','Graphics') $system
@@ -2607,6 +2677,15 @@ function Test-InfoSources([bool]$ru) {
 
 function Test-HealthHistory([bool]$ru) {
     $admin = $false
+    $run = @{ReportKind='health'; Detailed=$true}
+    $outputBox.Clear()
+    $bad = Get-SampleHardware bad-properties
+    $run.Copy = @{}
+    Complete-SystemInfo $bad
+    $text = Get-ReportText
+    Assert-Check ($bad.UpdatePartial -and $run.Copy.Incomplete -and $run.Copy.History -match '   5$' -and
+        ($run.Copy.History -join '') -notmatch 'KB|0x|PRIVATE' -and $text -match '(?s)KB501.*0xFFFFFFFF.*KB501.*0x00000007.*KB503.*KB504' -and
+        $text -notmatch 'PRIVATE|0x00000008|KB505|0x00000000') "unreadable WUA properties keep five latest failures and count only in copy $ru"
     $run = @{ReportKind='health'; Detailed=$true}
     $outputBox.Clear()
     $partial = Get-SampleHardware partial-update
@@ -2961,6 +3040,38 @@ function Test-DiskHistoryConflicts([bool]$ru) {
     Assert-Check ($outputBox.Text -match 'Противоречивые сведения|Conflicting results' -and $outputBox.Text -notmatch 'PRIVATE') "CHKDSK history conflict $ru"
 }
 
+function Test-CompletionNotice([bool]$ru) {
+    . Initialize-LogicOutput
+    $form = @{ WindowState='Minimized' }
+    function Save-RecoveryLog { 'PRIVATE.txt' }
+    function Show-CompletionNotice($text) { $run.Signals += @($text) }
+    $run.Signals = @()
+    $run.Operation = 'diagnose'
+    $run.Index = $run.OutputStart = 0
+    $run.Clock = @{Elapsed=[timespan]::FromMinutes(2)}
+    $run.NextSave = 200
+    $run.Steps = @('dism.exe /Online /Cleanup-Image /ScanHealth','sfc.exe /verifyonly')
+    $run.Process = [IO.MemoryStream]::new()
+    Add-Member -InputObject $run.Process NoteProperty HasExited $false
+    Add-Member -InputObject $run.Process NoteProperty ExitCode 3010
+    $run.Err = @{Pending=@{IsCompleted=$false}}
+    Update-Recovery
+    Add-RecoveryOutput "[==100%==]`r" @{}
+    Update-Recovery
+    $run.Process.HasExited = $true
+    Update-Recovery
+    Assert-Check (!$run.Signals.Count -and $run.Process) "no signal during silence, at 100 percent or before stderr EOF $ru"
+    $run.Err = @{ Line="PRIVATE`rError: 50" }
+    Update-Recovery
+    Update-Recovery
+    Assert-Check ($run.Signals.Count -eq 1 -and $run.Signals[0] -match 'перезагруз|restart' -and
+        $run.Signals[0] -notmatch 'PRIVATE|Error:|50' -and $outputBox.Text -match 'Error: 50' -and $save.Enabled) "one private restart notification after late error $ru"
+    $form.WindowState = 'Normal'
+    $run.Operation = 'verify'
+    Complete-Recovery 'PRIVATE'
+    Assert-Check ($run.Signals.Count -eq 1) "no notification for restored window $ru"
+}
+
 function Test-SplitOutput([bool]$ru) {
     . Initialize-LogicOutput
     $prefix = LocalText 'Хранилище компонентов восстановить' 'The component store cannot'
@@ -3055,6 +3166,18 @@ function Test-ConflictingOutput([bool]$ru) {
 }
 
 function Test-CommandResults([bool]$ru) {
+    $scan = $modern[0].Steps[0]
+    foreach ($pair in @(@(21,'не готово|not ready'),@(50,'не поддерживается|not supported'),@(1223,'отменена|cancelled'),@(1392,'не читаются|unreadable'),@(1460,'время ожидания|timed out'),@(112,'Недостаточно места|Not enough disk space'))) {
+        foreach ($code in $pair[0],(0x80070000 -bor $pair[0])) {
+            $summary = Get-RecoverySummary $scan '' $code
+            Assert-Check ($summary -match $pair[1] -and $summary.Contains("$code") -and $summary -notmatch 'UAC') "DISM exit $code $ru"
+        }
+        $outcome = @{}
+        $summary = Get-RecoverySummary $scan "Error: $($pair[0])" 0 'sfc.exe /verifyonly' $outcome
+        Assert-Check ($outcome.DismFailure -and $summary -match $pair[1] -and $summary -match 'пропущен|skipped') "DISM output conflicts with exit 0 $($pair[0]) $ru"
+    }
+    $two = Get-RecoverySummary $scan 'Error: 0x80070570' 21
+    Assert-Check ($two -match '(?s)21 .*0x80070570.*(не читаются|unreadable)' -and (Get-RecoverySummary $scan '' 9999) -match 'журнал DISM|DISM log') "different process and output errors $ru"
     foreach ($plan in $modern) {
         if (!$plan.Steps.Count -or $plan.Id -in 'diagnose','repair') { continue }
         $success = switch ($plan.Id) {
@@ -3344,6 +3467,14 @@ function Test-SourceFiles {
     $name = 'Local\WR-Test-' + [guid]::NewGuid()
     $first = Open-WindowSignal $name $false
     try {
+        $windowSignal = $first
+        $form = [pscustomobject]@{WindowState='Minimized'; Calls=0}
+        Add-Member -InputObject $form ScriptMethod Activate { $this.Calls++ }
+        $run = @{LastResult='keep'; Operation='diagnose'}
+        [void](Open-WindowSignal $name $false)
+        Update-WindowSignal
+        Update-WindowSignal
+        Assert-Check ($form.WindowState -eq 'Normal' -and $form.Calls -eq 1 -and $run.LastResult -eq 'keep' -and $run.Operation -eq 'diagnose') 'single activation restores minimized window without restarting operation'
         $next = Open-WindowSignal $name 'diagnose'
         Assert-Check ($next -and !(Open-WindowSignal $name $false) -and $first.WaitOne(0)) 'duplicate opening while preparing elevation'
         $first.Dispose()
@@ -3666,6 +3797,25 @@ function Test-StartFailure([bool]$ru) {
     $choice.SelectedIndex = 0
 }
 
+function Test-SkipDuringOutput {
+    function Save-RecoveryLog { throw 'Simulated write failure' }
+    function Start-RecoveryStep { throw 'Unexpected next step' }
+    foreach ($phase in 'silent','output','failed checkpoint') {
+        $run = @{Operation='diagnose'; Index=0; Steps=$plans[0].Steps; Clock=[Diagnostics.Stopwatch]::StartNew()}
+        $outputBox.Clear()
+        $stop.Enabled = $true
+        $click = $stop.BeginInvoke([Action]{ $stop.PerformClick() })
+        if ($phase -ne 'silent') { Add-RecoveryOutput ("regular line`n" * 350) @{} }
+        if ($phase -eq 'failed checkpoint') { Save-InterimReport -Checkpoint }
+        [Windows.Forms.Application]::DoEvents()
+        Assert-Check ($click.IsCompleted -and $run.Stop -and !$stop.Enabled) "skip accepted during $phase"
+        $stop.PerformClick()
+        Set-SyntheticOutput 'No component store corruption detected.' 0
+        Assert-Check (!$run.Operation -and $run.Index -eq 1 -and $save.Enabled -and $run.Unsaved -and
+            $outputBox.Text -match 'пропущены|Skipped the remaining') "skip leaves current output available during $phase"
+    }
+}
+
 function Test-Queue([int]$exitCode, [bool]$skip, [int]$secondCode = 0) {
     function Save-RecoveryLog { 'mock.txt' }
     $run.Steps = @("cmd.exe /d /c echo first & echo errtest 1>&2 & exit /b $exitCode", "cmd.exe /d /c echo second & exit /b $secondCode")
@@ -3684,6 +3834,41 @@ function Test-Queue([int]$exitCode, [bool]$skip, [int]$secondCode = 0) {
     Assert-Check (($outputBox.Text -match '(?m)^second') -eq (!$skip -and $exitCode -eq 0)) "queue exit=$exitCode skip=$skip second=$secondCode"
     if ($secondCode) {
         Assert-Check ($outputBox.Text.Contains("[Exit $secondCode /") -and $status.Text.Contains(('0x{0:X8}' -f $secondCode)) -and $start.Enabled -and $choice.Enabled -and !$stop.Enabled) 'second step failure and UI recovery'
+    }
+}
+
+function Test-OutputBurst {
+    $ru = $false
+    $logFolders = @([IO.Path]::GetTempPath())
+    $command = 'dism.exe /Online /Cleanup-Image /RestoreHealth /NoRestart'
+    $early = 'The component store cannot be repaired.'
+    $success = 'The restore operation completed successfully.'
+    [void]$outputBox.Handle
+    foreach ($count in 10,1000,10000) {
+        $run = @{ Operation='repair'; Index=0; Started=Get-Date; Clock=[Diagnostics.Stopwatch]::StartNew(); SavedLength=0 }
+        $outputBox.Clear()
+        $pipe = @{Pending=$true}
+        $data = "$early`n" + ("normal line`n" * $count) + "$success`n"
+        $peak = $longest = 0
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            for ($i=0; $i -lt $data.Length; $i+=4096) {
+                $tick = $watch.ElapsedMilliseconds
+                Add-RecoveryOutput $data.Substring($i,[Math]::Min(4096,$data.Length-$i)) $pipe
+                if (!$i) { Save-InterimReport -Checkpoint }
+                $longest = [Math]::Max([long]$longest, $watch.ElapsedMilliseconds - $tick)
+                $peak = [Math]::Max([long]$peak, [Environment]::WorkingSet)
+            }
+            $path = Save-RecoveryLog -Final
+            "Output bench $count lines: $($watch.ElapsedMilliseconds) ms, max batch $longest ms, sampled working set $([Math]::Round($peak/1MB)) MiB"
+            $txt = [IO.File]::ReadAllText($path)
+            $outcome = @{}
+            [void](Get-RecoverySummary $command $txt 0 'sfc.exe /scannow' $outcome)
+            Assert-Check ($txt.Replace("`r",'') -ceq $data -and $pipe.Unrepairable -and $outcome.DismFailure) "early refusal and final TXT survive $count lines"
+        } finally {
+            if ($run.Writer) { $run.Writer.Dispose() }
+            if ($run.LogPath) { [IO.File]::Delete($run.LogPath) }
+        }
     }
 }
 
@@ -4037,6 +4222,7 @@ if ($Gui) {
         }
         Output = {
             Test-LiveOutput
+            Test-OutputBurst
             foreach ($language in $true,$false) {
                 Test-OutputLoss $language Out
                 Test-OutputLoss $language Err
@@ -4051,6 +4237,7 @@ if ($Gui) {
                 Test-StartFailure $language
             }
             Test-AdminSession
+            Test-SkipDuringOutput
             Test-Queue 0 $false 7
             Test-Queue 0 $false
             Test-Queue 5 $false
@@ -4140,6 +4327,7 @@ if ($Gui) {
                 Test-NextSteps $language
                 Test-LocalizedResults $language
                 Test-CommandResults $language
+                Test-CompletionNotice $language
                 Test-SplitOutput $language
                 Test-ConflictingResults $language
                 Test-StepOutcomes $language
