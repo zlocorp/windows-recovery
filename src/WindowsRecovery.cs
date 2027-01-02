@@ -13,6 +13,15 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("LWGAME TEAM")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 LWGAME TEAM")]
 
+namespace LWGAME
+{
+    public static class NativeButton
+    {
+        [DllImport("user32.dll", ExactSpelling = true)]
+        public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    }
+}
+
 // Framework WinForms can require an external app.config for its DpiChanged event.
 public sealed class RecoveryWindow : Form
 {

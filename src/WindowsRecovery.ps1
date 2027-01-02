@@ -53,6 +53,10 @@ function Get-LogFolders($path, $local) {
     [IO.Path]::Combine([IO.Path]::GetDirectoryName($path), 'logs')
     if ($local) { [IO.Path]::Combine($local, 'LWGAME\WindowsRecovery\logs') }
 }
+if ($Launcher -and $MyInvocation.InvocationName -ne '.') {
+    Start-Process -FilePath $hostPath -WindowStyle Hidden -WorkingDirectory $system -ArgumentList $hostArgs
+    return
+}
 if ($MyInvocation.InvocationName -ne '.') {
     $logEntry = if ($MyInvocation.MyCommand.Path) { Join-Path (Split-Path -Parent $PSScriptRoot) 'Start.cmd' } else { $entry }
     $logFolders = @(Get-LogFolders $logEntry ([Environment]::GetFolderPath('LocalApplicationData')))
@@ -121,7 +125,7 @@ function Get-PlanHelp {
         }
         $access = LocalText 'Только чтение через CIM/WMI и другие средства Windows. Программа не запрашивает повышение прав и не запускает проверок. Прочерк означает, что значение недоступно. В TXT нет имени пользователя, имени компьютера, сетевых адресов и путей.' 'Read only, using CIM/WMI and other Windows tools. No elevation request or new scans. A dash means a value is unavailable. The TXT omits user and computer names, network addresses and paths.'
         $limit = LocalText 'Сбор можно остановить. Через 60 секунд программа завершит ожидание и сохранит доступную часть отчёта.' 'You can stop collection. After 60 seconds the app stops waiting and saves the available details.'
-        $open = LocalText 'Нажмите путь к журналу под итогом, чтобы открыть папку с отчётом.' 'Click the log path below the result to open the report folder.'
+        $open = LocalText 'После сохранения нажмите «Открыть папку с отчётом» под итогом.' 'After saving, click “Open report folder” below the result.'
         return "$details`r`n`r`n$access`r`n`r`n$limit`r`n`r`n$logHint $open"
     }
     $steps = @(Get-SelectedSteps -ForHelp)
@@ -184,6 +188,7 @@ function Get-PlanHelp {
     $notice = Get-SourceNotice $steps[0]
     if ($notice) { $parts += $notice }
     $parts += $logHint
+    $parts += LocalText 'После первой записи нажмите «Открыть папку с отчётом». Пока идёт проверка, файл ещё пополняется.' 'Click “Open report folder” after the first save. The report is updated while the check runs.'
     $parts += LocalText 'Путь к журналу появится в конце отчёта. Чтобы начать, закройте справку и нажмите "Запустить".' 'To start, close this window and click "Run". When the last step finishes, you''ll find the log file location at the end of the report.'
     $parts -join "`r`n`r`n"
 }
@@ -387,6 +392,21 @@ function Get-StoreSession($text, $start, $end) {
     LocalText "CBS.log (DISM) — обнаружено: $($counts.Detected), исправлено: $($counts.Repaired)." "CBS.log (DISM) — detected: $($counts.Detected), repaired: $($counts.Repaired)."
 }
 
+function Get-StepTitle($command, $index, $count) {
+    $action = switch -Wildcard (($command -split ' /Source:', 2)[0]) {
+        '*/CheckHealth' { LocalText 'DISM ищет отметку о повреждении хранилища' 'DISM checks for a corruption flag' }
+        '*/ScanHealth' { LocalText 'DISM проверяет хранилище компонентов Windows' 'DISM scans the Windows component store' }
+        '*/RestoreHealth*' { LocalText 'DISM восстанавливает хранилище компонентов' 'DISM repairs the component store' }
+        '*/AnalyzeComponentStore' { LocalText 'DISM оценивает размер хранилища компонентов' 'DISM analyzes component store size' }
+        '*/StartComponentCleanup*' { LocalText 'DISM удаляет устаревшие компоненты' 'DISM removes superseded components' }
+        '*/verifyonly' { LocalText 'SFC проверяет системные файлы' 'SFC checks system files' }
+        '*/scannow' { LocalText 'SFC проверяет и восстанавливает файлы' 'SFC checks and repairs system files' }
+        'chkdsk.exe *' { LocalText 'CHKDSK проверяет системный том' 'CHKDSK checks the Windows drive' }
+        default { $command.Split(' ')[0] }
+    }
+    (LocalText 'Шаг {0} из {1}. {2}' 'Step {0} of {1}. {2}') -f ($index + 1), $count, $action
+}
+
 function Start-RecoveryStep {
     $command = $run.Steps[$run.Index]
     $blocked = Get-ServicingBlock $command
@@ -405,7 +425,7 @@ function Start-RecoveryStep {
     $run.ProgressStart = $null
     $run.AtHundred = $null
     $run.WaitShown = $null
-    $run.Title = '{0}/{1}   {2}' -f ($run.Index + 1), $run.Steps.Count, $exe
+    $run.Title = Get-StepTitle $run.Steps[$run.Index] $run.Index $run.Steps.Count
     $run.LastOutput = $run.Clock.Elapsed.TotalSeconds
     $run.StepStatus = $run.Title
     $status.Text = $run.StepStatus
@@ -499,25 +519,26 @@ function Get-CbsDetails($boundary) {
             if (!$line.Contains('[SR]')) { continue }
             # A buffered entry from an earlier check can arrive after the snapshot.
             if ($line -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)' -and $Matches[1] -le $boundary.Start) { continue }
-            if ($line -match '\[SR\] Cannot repair member file (?:\[l:[^\]]+\])?["'']([^"''\\]+)["'']') {
+            if ($line -match '\[SR\]\s+Cannot repair member file\s+(?:\[(?:ml|l):[^\]]+\]\s*)?["'']([^"''\\]+)["'']') {
                 $name = $Matches[1]
-            } elseif ($line -match '\[SR\] (?:Repairing corrupted file|Repaired file) (.+?) (?:from store|by copying from backup)') {
-                $path = $Matches[1] -replace '["'']\[(?:ml|l):[^\]]+\]["'']','\'
-                $name = ($path -split '\\')[-1] -replace '^\[(?:ml|l):[^\]]+\]',''
+            } elseif ($line -match '\[SR\]\s+(?:Repairing (?:corrupted )?file|Repaired file|Could not reproject corrupted file):?\s+(.+?)(?:\s+from (?:the )?store\b|\s+by copying from backup\b|\s*;\s*source file in store\b)') {
+                $path = $Matches[1] -replace '["'']\s*\[(?:ml|l):[^\]]+\]\s*["'']','\'
+                $name = ($path -split '[\\/]')[-1] -replace '^\[(?:ml|l):[^\]]+\]\s*',''
                 $name = $name.Trim('"',"'")
             } else { continue }
             if ($name -and $name -notmatch '[<>:"/\\|?*\x00-\x1f\uFFFD]') { $names[$name] = $true }
             if ($names.Count -gt 100) { break }
         }
         if ($names.Count) {
-            $title = LocalText 'Имена из CBS.log за время шага SFC. Список может быть неполным, одинаковые имена объединены. Принадлежность строк этому запуску не подтверждена.' 'Names from CBS.log during this SFC step. The list may be incomplete and identical names are grouped. Entries may belong to another session.'
+            $title = LocalText 'Файлы, упомянутые в CBS.log за время проверки SFC. Список может быть неполным или содержать записи другой проверки. Одинаковые имена объединены. По списку нельзя судить об исправлении каждого файла.' 'Files mentioned in CBS.log during the SFC check. The list may be incomplete or include entries from another check. Identical names are grouped. The list does not confirm individual repairs.'
             if ($names.Count -gt 100) {
                 $names.Remove($name)
                 $title += LocalText ' Показаны первые 100 имён.' ' Showing the first 100 names.'
             }
             return "$title`r`n  " + (($names.Keys | Sort-Object) -join "`r`n  ")
         }
-        if ($text -match '\[SR\]') { return (LocalText 'CBS.log: имена файлов за этот шаг не определены.' 'CBS.log: no file names identified for this step.') }
+        if ($text -match '\[SR\]') { return (LocalText 'В CBS.log есть записи SFC, но определить имена файлов за эту проверку не удалось.' 'CBS.log contains SFC entries, but no file names could be identified for this check.') }
+        return (LocalText 'В прочитанной части CBS.log нет записей SFC.' 'No SFC entries were found in the part of CBS.log read for this check.')
     } catch { return $unavailable }
     $unavailable
 }
@@ -535,24 +556,27 @@ function Add-RecoveryOutput([string]$chunk, $reader) {
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
         $partial = ($i -eq $lines.Count - 1) -and $reader.Pending
-        if ($partial) { $reader.Line = $line }
-        if ($restore -and !$partial -and !$reader.Unrepairable -and ($line -or $i -lt $lines.Count - 1)) {
+        if ($partial) { $reader.Line = $line; continue }
+        if ($restore -and !$reader.Unrepairable -and ($line -or $i -lt $lines.Count - 1)) {
             $reader.Unrepairable = Test-StoreRefusal $line $reader
         }
         if (!$line.Trim()) { continue }
         $diskProgress = $line -match '^\s*(?:Ход выполнения:\s*готово \d+ из \d+; стадия: \d+%; всего:|Progress:\s*\d+ of \d+ done; Stage: \d+%; Total:)\s*\d+%;\s*ETA:\s*(\d+:\d+:\d+)[. ]*$'
         if ($diskProgress) { $eta = $Matches[1] }
-        $isProgress = $line -match '^\s*(?:\[[= ]*\d+(?:[.,٫．，]\d+)?\s*[%٪％][= ]*\]|Проверка\s+\d+%\s+завершена\.?|Verification\s+\d+%\s+complete\.?)\s*$'
-        $partialSfc = $partial -and $line -match '^\s*(?:Проверка|Verification)\s+\d+(?:[.,٫．，]\d+)?\s*[%٪％]\s*$'
-        if ($partial -and !$isProgress -and !$partialSfc -and !$diskProgress) { continue }
+        $isProgress = $line -match '^\s*(?:\[[= ]*\d+(?:[.,٫．，]\d+)?\s*[%٪％][= ]*\]|Проверка\s+\d+(?:[.,٫．，]\d+)?\s*[%٪％]\s+завершена\.?|Verification\s+\d+(?:[.,٫．，]\d+)?\s*[%٪％]\s+complete\.?)\s*$'
         $run.LastOutput = $run.Clock.Elapsed.TotalSeconds
-        if ($diskProgress -or $isProgress -or $partialSfc) {
+        if ($diskProgress -or $isProgress) {
             # Only the total, not the stage percentage, belongs on the CHKDSK bar.
-            $percent = [regex]::Match($line, '(?<![\d.,٫．，])(\d{1,3})(?:[.,٫．，]\d+)?\s*[%٪％]', 'RightToLeft')
+            $percent = [regex]::Match($line, '(?<![\d.,٫．，])(\d{1,3})(?:[.,٫．，](\d+))?\s*[%٪％]', 'RightToLeft')
             if ($percent.Success) {
                 $value = 0
                 foreach ($digit in $percent.Groups[1].Value.ToCharArray()) {
                     $value = $value * 10 + [char]::GetNumericValue($digit)
+                }
+                if ($value -eq 100) {
+                    foreach ($digit in $percent.Groups[2].Value.ToCharArray()) {
+                        if ([char]::GetNumericValue($digit) -ne 0) { $value = 101; break }
+                    }
                 }
                 if ($value -le 100) {
                     $progress.Style = 'Continuous'
@@ -564,7 +588,7 @@ function Add-RecoveryOutput([string]$chunk, $reader) {
                     $status.Text = $run.StepStatus
                 }
             }
-            if ($diskProgress -or $partialSfc) { continue }
+            if ($diskProgress) { continue }
         }
         if ($isProgress) {
             if ($null -eq $run.ProgressStart) { $run.ProgressStart = $outputBox.TextLength }
@@ -1181,23 +1205,32 @@ function Get-HardwareData {
         $searcher = (New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop).CreateUpdateSearcher()
         $count = [Math]::Min(100, $searcher.GetTotalHistoryCount())
         if ($count) {
-            $history = @($searcher.QueryHistory(0, $count) | Where-Object { $_.Operation -eq 1 })
-            $data.LastUpdate = ($history | Where-Object { $_.ResultCode -eq 2 } | Select-Object -First 1).Date
-            if ($detailed) {
-                $seen = @{}
-                $data.UpdateFailures = @(
-                    foreach ($entry in $history) {
-                        $kb = if ($entry.Title -match '\bKB\d+\b') { $matches[0] }
-                        $identity = $entry.UpdateIdentity
-                        $key = if ($identity.UpdateID -and $null -ne $identity.RevisionNumber) { "$($identity.UpdateID)/$($identity.RevisionNumber)" }
-                        if ($key -and $seen[$key]) { continue }
-                        if ($key) { $seen[$key] = $true }
-                        if ($entry.ResultCode -eq 4 -and $entry.Date -is [datetime]) {
-                            $code = if ($null -ne $entry.HResult) { '0x{0:X8}' -f [int]$entry.HResult }
-                            @{ KB=$kb; Date=$entry.Date; Code=$code }
-                        }
+            $history = @($searcher.QueryHistory(0, $count))
+            $seen = @{}
+            $foundSuccess = $false
+            $data.UpdateFailures = @()
+            foreach ($entry in $history) {
+                try {
+                    if ($entry.Operation -ne 1) { continue }
+                    $identity = try { $entry.UpdateIdentity } catch { $data.UpdatePartial = $true; $null }
+                    $key = if ($identity.UpdateID -and $null -ne $identity.RevisionNumber) { "$($identity.UpdateID)/$($identity.RevisionNumber)" }
+                    $latest = !$key -or !$seen[$key]
+                    if ($key) { $seen[$key] = $true }
+                    if ($entry.ResultCode -eq 2 -and !$foundSuccess) {
+                        $foundSuccess = $true
+                        if ($entry.Date -is [datetime]) { $data.LastUpdate = $entry.Date }
+                        else { $data.UpdatePartial = $true }
                     }
-                ) | Select-Object -First 5
+                    if (!$detailed -or !$latest -or $entry.ResultCode -ne 4 -or $data.UpdateFailures.Count -ge 5) { continue }
+                    $failure = @{}
+                    $data.UpdateFailures += $failure
+                    try { if ($entry.Date -is [datetime]) { $failure.Date = $entry.Date } }
+                    catch { $data.UpdatePartial = $true }
+                    try { if ($entry.Title -match '\bKB[0-9]+\b') { $failure.KB = $matches[0] } }
+                    catch { $data.UpdatePartial = $true }
+                    if ($null -ne $entry.HResult) { $failure.Code = '0x{0:X8}' -f [int]$entry.HResult }
+                    if (!$failure.Date -or !$failure.Code -or !$key) { $data.UpdatePartial = $true }
+                } catch { $data.UpdatePartial = $true }
             }
         }
         Set-SourceState $data 'WUA (History)' $history
@@ -1310,6 +1343,9 @@ function Complete-SystemInfo($data) {
             if ($data.LastUpdate -is [datetime]) {
                 (LocalText 'Последняя успешная установка: ' 'Last successful installation: ') + $data.LastUpdate.ToLocalTime().ToString('g')
             }
+            if ($data.UpdatePartial) {
+                LocalText 'История обновлений неполная. В некоторых записях не удалось прочитать все данные.' 'Update history is incomplete. Some entries have missing or unreadable details.'
+            }
             $updates = $data.Hotfixes | Where-Object { $_.HotFixID -match '^KB\d+$' -and $_.InstalledOn -is [datetime] } |
                 Sort-Object InstalledOn -Descending | Select-Object -First 5
             Format-InfoTable @(
@@ -1321,11 +1357,12 @@ function Complete-SystemInfo($data) {
                 LocalText 'До пяти отказов из последних 100 событий.' 'Up to five failures from the latest 100 events.'
                 Format-InfoTable @(
                     foreach ($failure in $data.UpdateFailures) {
-                        if ($failure.Date -is [datetime] -and (!$failure.Code -or $failure.Code -match '^0x[0-9a-f]{8}$') -and (!$failure.KB -or $failure.KB -match '^KB[0-9]+$')) {
+                        if ((!$failure.Date -or $failure.Date -is [datetime]) -and (!$failure.Code -or $failure.Code -match '^0x[0-9a-f]{8}$') -and (!$failure.KB -or $failure.KB -match '^KB[0-9]+$')) {
                             $code = $failure.Code
                             if ($code -eq '0x80073712') { $code += LocalText ' (ошибка хранилища компонентов при обновлении)' ' (component store error during update)' }
                             if ($code -eq '0x80070643') { $code += LocalText ' (причина не установлена, код не подтверждает нехватку места)' ' (cause unknown, this code alone does not establish low space)' }
-                            ,@($failure.Date.ToLocalTime().ToString('g'), $failure.KB, $code)
+                            $date = if ($failure.Date) { $failure.Date.ToLocalTime().ToString('g') } else { LocalText 'Дата неизвестна' 'Unknown date' }
+                            ,@($date, $failure.KB, $code)
                         }
                     }
                 )
@@ -1564,14 +1601,17 @@ function Set-OutputLoss($stream) {
 }
 
 function Set-ReportLink($path, $label, [switch]$Manual) {
+    if (!$logLink) { return }
     $logLink.Tag = $path
     if ($path) {
         $folder = if ([IO.Path]::GetDirectoryName($path) -eq $logFolders[1]) { '%LOCALAPPDATA%\LWGAME\WindowsRecovery\logs' } else { 'logs' }
         $caption = if ($Manual) { [IO.Path]::GetFileName($path) } else { "$folder\$([IO.Path]::GetFileName($path))" }
         $startTip.SetToolTip($logLink, $path)
-        $logLink.Text = "$label   $caption"
-        $logLink.LinkArea = [Windows.Forms.LinkArea]::new($label.Length + 3, $caption.Length)
-        $logLink.AccessibleName = (LocalText 'Открыть папку с отчётом' 'Open report folder') + " $caption"
+        $open = LocalText 'Открыть папку с отчётом' 'Open report folder'
+        if ($caption.Length -gt 48) { $caption = $caption.Substring(0,20) + '...' + $caption.Substring($caption.Length-25) }
+        $logLink.Text = "$open   $label   $caption"
+        $logLink.LinkArea = [Windows.Forms.LinkArea]::new(0, $open.Length)
+        $logLink.AccessibleName = "$open   $label   $([IO.Path]::GetFileName($path))"
     }
     $status.Design.H = if ($path) { 40 } else { 72 }
     $status.Height = [int]($status.Design.H * $form.Design.Dpi / 96)
@@ -1683,12 +1723,12 @@ function Complete-Recovery($message) {
             $log = Save-RecoveryLog -Final
             $run.Unsaved = $false
             $label = if ($run.PartialFile) { LocalText 'Полный отчёт' 'Full report' } else { LocalText 'Журнал' 'Log file' }
-            if ($run.ReportKind) {
-                Set-ReportLink $log $label
-            } else {
+            Set-ReportLink $log $label
+            if (!$run.ReportKind) {
                 $outputBox.AppendText("`r`n$label   $log`r`n")
             }
         } catch {
+            Set-ReportLink $null
             $run.Unsaved = $true
             $outputBox.AppendText("`r`n$(Get-AppFailure (LocalText 'запись отчёта' 'saving report') $run.Operation)`r`n")
             if ($run.ReportKind) {
@@ -1724,6 +1764,20 @@ function Stop-SystemInfo($reason) {
     if ($snapshot.Sources) { $snapshot.Sources = $snapshot.Sources.Clone() }
     $snapshot.Interrupted = $reason
     Complete-SystemInfo $snapshot
+}
+
+function Save-InterimReport([switch]$Checkpoint) {
+    try {
+        $path = Save-RecoveryLog -Checkpoint:$Checkpoint
+        if ($path -and $path -ne $logLink.Tag) {
+            Set-ReportLink $path (LocalText 'Идёт запись' 'Writing')
+        }
+    } catch {
+        Set-ReportLink $null
+        $run.NextSave = [double]::PositiveInfinity
+        $run.ProgressStart = $null
+        $outputBox.AppendText((LocalText "Не удалось сохранить промежуточный отчёт.`r`n" "Could not save the interim report.`r`n"))
+    }
 }
 
 function Update-Recovery {
@@ -1785,12 +1839,7 @@ function Update-Recovery {
         }
         if ($run.Operation -and $run.Clock -and $duration.TotalSeconds -ge $run.NextSave) {
             $run.NextSave = $duration.TotalSeconds + 5
-            try { [void](Save-RecoveryLog -Checkpoint) }
-            catch {
-                $run.NextSave = [double]::PositiveInfinity
-                $run.ProgressStart = $null
-                $outputBox.AppendText((LocalText "Не удалось сохранить промежуточный отчёт.`r`n" "Could not save the interim report.`r`n"))
-            }
+            Save-InterimReport -Checkpoint
         }
         return
     }
@@ -1866,10 +1915,7 @@ function Update-Recovery {
     if ($run.Stop) {
         Complete-Recovery (LocalText 'Оставшиеся операции пропущены.' 'Skipped the remaining steps.')
     } else {
-        if ($run.Operation) {
-            try { [void](Save-RecoveryLog) }
-            catch { $outputBox.AppendText((LocalText "Не удалось сохранить промежуточный отчёт.`r`n" "Could not save the interim report.`r`n")) }
-        }
+        if ($run.Operation) { Save-InterimReport }
         Start-RecoveryStep
     }
 }
@@ -2503,7 +2549,37 @@ function Start-ElevatedPlan($arguments) {
     $info.WindowStyle = $hostStyle
     $child = [Diagnostics.Process]::Start($info)
     if (!$child) { throw [InvalidOperationException]::new() }
+    $child
+}
+
+function Update-Elevation {
+    $child = $run.Elevating
+    if (!$child) { return }
+    try {
+        $child.Refresh()
+        $exited = $child.HasExited
+        $caption = if (!$exited) { $child.MainWindowTitle }
+    } catch {
+        # The child can exit between Refresh and the window lookup.
+        if (!$child.HasExited) { return }
+        $exited = $true
+    }
+    if (!$exited) {
+        # Process.Start can return before the elevated form exists, or before an error dialog.
+        if ($caption -notin "$appName [Администратор]", "$appName [Administrator]") {
+            if ($run.ElevationTime.Elapsed.TotalSeconds -ge 15) {
+                $status.Text = LocalText 'Окно администратора ещё не готово. Проверьте, нет ли сообщения Windows.' 'Still waiting for the administrator window. Check for a Windows message.'
+            }
+            return
+        }
+        $run.Unsaved = $false
+        $form.Close()
+    } else {
+        $form.Enabled = $true
+        $status.Text = LocalText 'Окно администратора закрылось. Проверьте отчёт перед повторным запуском.' 'The administrator window closed. Check the report before trying again.'
+    }
     $child.Dispose()
+    $run.Elevating = $null
 }
 
 function Test-ExternalServicing {
@@ -2524,7 +2600,7 @@ function Enter-Servicing {
 
 function Start-Selection {
     $id = (Get-SelectedPlan).Id
-    if (!$id -or $timer.Enabled -or $run.Process) { return }
+    if (!$id -or $timer.Enabled -or $run.Process -or $run.Elevating) { return }
     try { $steps = @(Get-SelectedSteps) }
     catch { $status.Text = $_.Exception.Message; return }
     $useWim = $steps -match ' /Source:'
@@ -2553,14 +2629,15 @@ function Start-Selection {
             $arguments += ' -WimPath "{0}" -WimIndex {1} -WimStamp {2}' -f $path, $index, $stamp
         }
         try {
-            Start-ElevatedPlan $arguments
+            $status.Text = LocalText 'Открываем окно с правами администратора...' 'Opening the administrator window...'
+            $status.Refresh()
+            $run.Elevating = Start-ElevatedPlan $arguments
+            $run.ElevationTime = [Diagnostics.Stopwatch]::StartNew()
+            $form.Enabled = $false
         } catch {
             $status.Text = Get-LaunchFailure $_.Exception ([IO.Path]::GetFileName($hostPath))
             return
         }
-        # The elevated instance owns the rest of this session.
-        $run.Unsaved = $false
-        $form.Close()
         return
     }
     if ((Test-NeedsConfirmation $steps) -and !(Confirm-RecoverySteps $steps)) { return }
@@ -2594,6 +2671,7 @@ function Start-Selection {
     $run.Outcome = $run.FirstState = $run.Action = $null
     $run.Unsaved = $false
     $run.LogPath = $null
+    Set-ReportLink $null
     $run.PartialFile = $null
     $run.Operation = $id
     $run.ReportKind = if ($report) { $id }
@@ -3138,17 +3216,19 @@ public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wPara
     $logLink = New-UiControl LinkLabel '' 24 260 732 24
     $logLink.Visible = $false
     $logLink.UseMnemonic = $false
-    $status.Add_TextChanged({ if ($logLink.Tag) { Set-ReportLink $null } })
     $logLink.Add_LinkClicked({
         $path = $this.Tag
         $folder = [IO.Path]::GetDirectoryName($path)
         if (![IO.Directory]::Exists($folder)) {
-            $status.Text = LocalText 'Папка с отчётом недоступна.' 'The report folder is unavailable.'
+            $this.Text = LocalText 'Открыть папку с отчётом   Папка недоступна.' 'Open report folder   Folder unavailable.'
             return
         }
-        $arguments = if ([IO.File]::Exists($path)) { '/select,"{0}"' -f $path } else { '"{0}"' -f $folder }
+        $arguments = if ([IO.File]::Exists($path)) { '/select,"{0}"' -f $path } else {
+            $this.Text = LocalText 'Открыть папку с отчётом   Файл недоступен. Открываем папку.' 'Open report folder   File unavailable. Opening the folder.'
+            '"{0}"' -f $folder
+        }
         try { Start-Process -FilePath (Join-Path $env:windir 'explorer.exe') -ArgumentList $arguments }
-        catch { $status.Text = LocalText 'Не удалось открыть папку с отчётом.' 'Could not open the report folder.' }
+        catch { $this.Text = LocalText 'Открыть папку с отчётом   Проводник не открыл папку.' 'Open report folder   Explorer could not open the folder.' }
     })
     if ($build -lt 9200) {
         $status.Text = LocalText 'В Windows 7 доступна только проверка и восстановление через SFC.' 'On Windows 7, you can only check and repair system files with SFC.'
@@ -3161,7 +3241,6 @@ public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wPara
     $progress.AccessibleName = LocalText 'Ход текущей операции' 'Progress for this step'
     $outputBox = New-UiControl RichTextBox '' 24 312 732 ($footer - 10) -fontName 'Consolas'
     $outputBox.AccessibleName = LocalText 'Отчёт' 'Report'
-    $outputBox.Text = LocalText "Здесь появится вывод системных утилит.`r`nКоманды выбранной операции показаны выше." "You can see the commands above.`r`nClick Run to see the results here."
     $stop = New-UiControl Button (LocalText 'Пропустить следующие шаги' 'Skip remaining steps') 24 $footer 246 36
     $stop.Enabled = $false
     $about = New-UiControl LinkLabel (LocalText 'О программе' 'About') 280 $footer 108 36
@@ -3189,6 +3268,15 @@ public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wPara
     $form.Add_SystemColorsChanged({ Update-RecoveryTheme })
     $choice.Add_SelectedIndexChanged({
         Update-Selection
+        # RichTextBox normalizes CRLF when its handle is created.
+        if (!$run.LastId -and $outputBox.Text.Replace("`r",'') -ceq [string]$outputBox.Tag) {
+            $outputBox.Text = if ((Get-SelectedPlan).Id -in 'info','health') {
+                LocalText 'Здесь появится отчёт о выбранной операции.' 'The report for the selected operation will appear here.'
+            } else {
+                LocalText "Здесь появится вывод системных утилит.`r`nКоманды выбранной операции показаны выше." "You can see the commands above.`r`nClick Run to see the results here."
+            }
+            $outputBox.Tag = $outputBox.Text.Replace("`r",'')
+        }
         if (!$run.Operation -and $run.LastTitle -and $run.LastResult) {
             $status.Text = (LocalText 'Итог и отчёт' 'Result and report') + " — $($run.LastTitle)`r`n$($run.LastResult)"
         }
@@ -3282,14 +3370,40 @@ function Get-StartupPlan($options) {
     $selected[0]
 }
 
+function Open-WindowSignal($name, $handoff) {
+    # The elevated process keeps the session signal alive when the first form closes.
+    $created = $false
+    # A different administrator account may only signal or wait, never submit a command.
+    $security = [Security.AccessControl.EventWaitHandleSecurity]::new()
+    $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $interactive = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::InteractiveSid, $null)
+    $security.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($owner, 'FullControl', 'Allow'))
+    $security.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($interactive, 'Modify, Synchronize', 'Allow'))
+    try {
+        $signal = [Threading.EventWaitHandle]::new($false, 'AutoReset', $name, [ref]$created, $security)
+    } catch [UnauthorizedAccessException] {
+        $signal = [Threading.EventWaitHandle]::OpenExisting($name, 'Modify, Synchronize')
+    }
+    if ($created -or $handoff) { return $signal }
+    try { [void]$signal.Set() } finally { $signal.Dispose() }
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 if ($build -lt 7600) { throw 'Windows 7 or later is required.' }
-if ($Launcher) {
-    Start-Process -FilePath $hostPath -WindowStyle Hidden -WorkingDirectory $system -ArgumentList $hostArgs
-    return
-}
 try {
+    $windowSignal = Open-WindowSignal 'Local\LWGAME.WindowsRecovery.Window' $Task
+    if (!$windowSignal) { return }
     . Initialize-RecoveryWindow
+    $windowTimer = [Windows.Forms.Timer]::new()
+    $windowTimer.Interval = 200
+    $windowTimer.Add_Tick({
+        if ($run.Elevating) { Update-Elevation }
+        elseif ($windowSignal.WaitOne(0)) {
+            if ($form.WindowState -eq 'Minimized') { $form.WindowState = 'Normal' }
+            $form.Activate()
+        }
+    })
+    $windowTimer.Start()
     if ($PSBoundParameters.Count -or $args.Count) {
         if ($args.Count) { throw 'Unexpected arguments.' }
         $selectedPlan = Get-StartupPlan $PSBoundParameters
@@ -3310,6 +3424,9 @@ try {
     $issue = Get-AppFailure (LocalText 'открытие окна' 'window initialization') 'PS1'
     [void][Windows.Forms.MessageBox]::Show($issue, 'LWGAME Windows Recovery', 'OK', 'Error')
 } finally {
+    if ($windowTimer) { $windowTimer.Dispose() }
+    if ($run.Elevating) { $run.Elevating.Dispose() }
+    if ($windowSignal) { $windowSignal.Dispose() }
     if ($timer) { $timer.Dispose() }
     if ($form) { $form.Dispose() }
 }

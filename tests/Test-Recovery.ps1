@@ -175,6 +175,7 @@ if ($TestExe) {
         $properties.FileVersion -eq $built.ToString()) 'EXE and file properties match VERSION including build'
     Assert-Check ($properties.CompanyName -ceq 'LWGAME TEAM' -and
         $properties.LegalCopyright -cmatch '^Copyright \(C\) \d{4} LWGAME TEAM$') 'EXE publisher and copyright'
+    Assert-Check ($assembly.GetType('LWGAME.NativeButton', $false)) 'native shield helper compiled into EXE'
     $windowType = $assembly.GetType('RecoveryWindow', $true).FullName
     . Initialize-RecoveryWindow -layoutDpi 120
     $parent = New-Object RecoveryTests.BackgroundForm
@@ -195,6 +196,18 @@ if ($TestExe) {
         }
         Assert-Check (![RecoveryTests.BackgroundForm]::Activations) 'EXE DPI test never activated'
     } finally { $timer.Dispose(); $form.Dispose(); $parent.Dispose() }
+    $created = $false
+    $signal = [Threading.EventWaitHandle]::new($false, 'AutoReset', 'Local\LWGAME.WindowsRecovery.Window', [ref]$created)
+    try {
+        if (!$created) { throw 'Windows Recovery is already running in this session.' }
+        $duplicate = Start-Process -FilePath $exePath -WorkingDirectory $system -WindowStyle Hidden -PassThru
+        try {
+            Assert-Check ($duplicate.WaitForExit(10000) -and $duplicate.ExitCode -eq 0 -and $signal.WaitOne(0)) 'second EXE signals the first instance and exits'
+        } finally {
+            if (!$duplicate.HasExited) { $duplicate.Kill() }
+            $duplicate.Dispose()
+        }
+    } finally { $signal.Dispose() }
     foreach ($suffix in 'plain','Проверка [1] & !','read-only','invalid task','incomplete WIM') {
         $base = if ($suffix -eq 'plain') { [IO.Path]::GetTempPath() } else { $repoRoot }
         $folder = [IO.Path]::Combine($base, ([guid]::NewGuid().ToString() + $suffix))
@@ -216,17 +229,18 @@ if ($TestExe) {
                     $text = 'Windows Recovery could not start this operation. Open the app and choose an operation from the list.'
                 }
             }
+            $watch = [Diagnostics.Stopwatch]::StartNew()
             $child = Start-Process -FilePath $exe @options -WorkingDirectory $system -WindowStyle Hidden -PassThru
             try {
-                $watch = [Diagnostics.Stopwatch]::StartNew()
                 $ready = $false
                 while (!$child.HasExited -and $watch.ElapsedMilliseconds -lt 15000) {
                     $ready = [RecoveryTests.Startup]::CloseForm($child, $button, $text)
                     if ($ready) { break }
-                    Start-Sleep -Milliseconds 100
+                    Start-Sleep -Milliseconds 25
                     $child.Refresh()
                 }
                 Assert-Check $ready "standalone EXE expected window: $suffix"
+                if (!$invalid) { "Startup ($suffix) ms: $($watch.ElapsedMilliseconds)" }
                 Assert-Check ($child.WaitForExit(5000) -and $child.ExitCode -eq [int]$invalid) "EXE exit code: $suffix"
             } finally {
                 try {
@@ -826,11 +840,23 @@ function Test-CbsDetails {
             'CSI [SR] Repairing corrupted file \??\C:\Windows\System32\one.dll from store'
             'CSI [SR] Repairing corrupted file [ml:520{260},l:12{6}]"??\C:\Windows"[l:14{7}]"two.dll" from store'
             'CSI [SR] Repaired file \SystemRoot\WinSxS\Manifests\[ml:24{12},l:18{9}]"three.inf" by copying from backup'
+            'CSI [SR] Repairing file: \??\C:\PRIVATE\four.dll from store'
+            'CSI [SR] Could not reproject corrupted file \??\C:\PRIVATE\five.dll; source file in store is also corrupted'
+            'CSI [SR] Cannot repair member file [l:7] "six.dll" of Test'
             'CSI Repairing corrupted file hidden.dll from store'
             '2019-01-01 12:34:56, Info CSI [SR] Repairing corrupted file old-buffered.dll from store'
         )
         [IO.File]::AppendAllLines($path, [string[]]$lines)
         $details = Get-CbsDetails $boundary
+        Assert-Check ($details -match 'four\.dll' -and $details -match 'five\.dll' -and $details -match 'six\.dll' -and $details -notmatch 'PRIVATE') 'CBS recognizes additional SR formats without paths'
+        foreach ($ru in $true,$false) {
+            $empty = Get-CbsBoundary $path
+            [IO.File]::AppendAllText($path,"CSI [SR] Verify complete`r`n")
+            Assert-Check ((Get-CbsDetails $empty) -match (LocalText 'определить имена' 'no file names')) "SR without filenames $ru"
+            $empty = Get-CbsBoundary $path
+            [IO.File]::AppendAllText($path,"CSI other client`r`n")
+            Assert-Check ((Get-CbsDetails $empty) -match (LocalText 'нет записей SFC' 'No SFC entries')) "unrelated CBS data $ru"
+        }
         Assert-Check ($details -notmatch 'old|hidden|repaired|CSI|Windows' -and $details -match '(?s)new.dll.*one.dll.*three.inf.*two.dll' -and [regex]::Matches($details,'(?i)new.dll').Count -eq 1) 'only distinct current SR names without repair claims'
         Assert-Check ($details -notmatch 'delayed.dll' -and [regex]::Matches($details,'one\.dll').Count -eq 1 -and $details -match 'grouped') 'CBS same-second ambiguity and duplicate base names'
         $second = Get-CbsBoundary $path
@@ -1192,6 +1218,37 @@ function Test-ElevationRequest($task) {
     Assert-RunShield $true
     Assert-Check ($mock.Args.EndsWith((' -Task {0} -WimPath "{1}" -WimIndex 4 -WimStamp {2}' -f $task,$fixture,$sourceInfo.Tag.Stamp))) "UAC gets $task, quoted WIM and metadata stamp"
     Assert-Check ($status.Text -match (LocalText 'UAC отменён' 'UAC cancelled') -and !$timer.Enabled -and !$form.IsDisposed -and $start.Enabled) 'UAC cancellation'
+}
+
+function Test-ElevationHandoff([bool]$ru) {
+    $admin = $false
+    . Initialize-RecoveryWindow -layoutDpi 96
+    $child = [pscustomobject]@{ HasExited=$false; MainWindowTitle=''; Disposed=$false }
+    Add-Member -InputObject $child ScriptMethod Refresh {}
+    Add-Member -InputObject $child ScriptMethod Dispose { $this.Disposed = $true }
+    function Start-ElevatedPlan { $run.Requests++; $child }
+    function Start-RecoveryStep { throw 'Unexpected servicing command' }
+    function Request-ReportChoice { 'No' }
+    try {
+        $form.Show()
+        $outputBox.Text = 'previous report'
+        $run.Unsaved = $true
+        Start-Selection
+        Start-Selection
+        Assert-Check ($run.Requests -eq 1 -and $run.Elevating -and $form.Visible -and !$form.Enabled) "keep original window during elevation $ru"
+        $run.ElevationTime = @{Elapsed=[timespan]::FromSeconds(16)}
+        $child.MainWindowTitle = $appName
+        Update-Elevation
+        Assert-Check ($form.Visible -and !$form.Enabled -and $status.Text -match 'ещё не готово|Still waiting') "startup error dialog is not readiness $ru"
+        $child.HasExited = $true
+        Update-Elevation
+        Assert-Check ($form.Enabled -and $run.Unsaved -and !$run.Elevating -and $child.Disposed -and $outputBox.Text -eq 'previous report') "restore original on early exit $ru"
+        $child.HasExited = $child.Disposed = $false
+        Start-Selection
+        $child.MainWindowTitle = $appName + (LocalText ' [Администратор]' ' [Administrator]')
+        Update-Elevation
+        Assert-Check ($form.IsDisposed -and !$run.Unsaved -and $child.Disposed -and $run.Requests -eq 2) "close only after selected elevated window appears $ru"
+    } finally { $timer.Dispose(); $form.Dispose() }
 }
 
 function Test-NativeTools {
@@ -1698,7 +1755,7 @@ function Test-ManualDestination([bool]$ru) {
             $outputBox.Text = $v
             Assert-Check ((Save-ReportAs) -and !$run.Unsaved -and [IO.File]::ReadAllText($path) -ceq $v -and
                 $logLink.Tag -eq $path -and $startTip.GetToolTip($logLink) -eq $path -and
-                $logLink.Text -ceq ((LocalText 'Сохранено' 'Saved') + '   Копия 1.txt')) "manual final path and text $v $ru"
+                $logLink.Text -ceq ((LocalText 'Открыть папку с отчётом   Сохранено' 'Open report folder   Saved') + '   Копия 1.txt')) "manual final path and text $v $ru"
         }
     } finally {
         Set-ReportLink $null
@@ -2049,8 +2106,8 @@ function Test-SystemInfo([int]$index) {
             Start-Sleep -Milliseconds 20
         }
         Assert-Check (!$run.Worker -and !$timer.Enabled -and $save.Enabled -and $start.Enabled -and $choice.Enabled -and $detailBox.Enabled -and $status.Text -match 'собраны') 'report finished and unlocked form'
-        Assert-Check ($logLink.Visible -and $logLink.Text -eq 'Журнал   logs\mock.txt' -and
-            $logLink.Text.Substring($logLink.LinkArea.Start, $logLink.LinkArea.Length) -eq 'logs\mock.txt') 'only the displayed report path is clickable'
+        Assert-Check ($logLink.Visible -and $logLink.Text.EndsWith('logs\mock.txt') -and
+            $logLink.Text.Substring($logLink.LinkArea.Start, $logLink.LinkArea.Length) -eq 'Открыть папку с отчётом') 'explicit open folder action'
         $expected = if ($index -eq 2) { 'Test CPU' } else { 'Обнаруженные проблемы' }
         Assert-Check ($outputBox.Text.Contains($expected) -and $run.Automatic -ceq (Get-ReportText) -and $status.Text -notmatch 'PRIVATE' -and $outputBox.Text -notmatch 'PRIVATE|mock.txt|WIM' -and
             $outputBox.Text.Contains($detailBox.Text) -eq $detailed) "same private report in both exports $index $detailed"
@@ -2307,6 +2364,14 @@ function Test-ReportFiles {
 
 function Test-ReportLinks {
     $run = @{}
+    $initial = $outputBox.Text
+    $choice.SelectedIndex = 2
+    Assert-Check ($outputBox.Text -match 'Здесь появится отчёт|The report for' -and !$logLink.Tag) 'information hint before first report'
+    $choice.SelectedIndex = 0
+    Assert-Check ($initial -and $outputBox.Text -eq $initial) 'command hint restored before starting'
+    $outputBox.Text = 'Existing report'
+    $choice.SelectedIndex = 3
+    Assert-Check ($outputBox.Text -eq 'Existing report') 'only the initial hint can be replaced'
     $launch = @{}
     function Start-Process($FilePath, $ArgumentList, $Verb) {
         $launch.Program = $FilePath
@@ -2318,6 +2383,23 @@ function Test-ReportLinks {
     try {
         [void][IO.Directory]::CreateDirectory($folder)
         [IO.File]::WriteAllText($blocked,'blocked')
+        $logFolders = @($folder)
+        $run = @{ Operation='diagnose'; Started=Get-Date }
+        $outputBox.Text = 'Progress'
+        Save-InterimReport -Checkpoint
+        $status.Text = '37%'
+        Assert-Check ($logLink.Visible -and $logLink.Tag -eq $run.LogPath -and $logLink.Text -match 'Writing|Идёт запись') 'first checkpoint survives status changes'
+        Complete-Recovery 'done'
+        $choice.SelectedIndex = 2
+        Assert-Check ($logLink.Visible -and $logLink.Tag -eq $run.LogPath -and $logLink.Text -notmatch 'Writing|Идёт запись') 'servicing report stays linked across selection'
+        [IO.File]::Delete($run.LogPath)
+        $long = Join-Path $folder (('long ' * 30) + 'report.txt')
+        Set-ReportLink $long 'Saved' -Manual
+        Assert-Check ($logLink.Text.EndsWith('report.txt') -and $logLink.Text.Contains('...') -and $startTip.GetToolTip($logLink) -eq $long) 'long report keeps full tooltip and extension'
+        $result = $status.Text
+        Set-ReportLink (Join-Path $folder 'missing\file.txt') 'Saved' -Manual
+        ([Windows.Forms.IButtonControl]$logLink).PerformClick()
+        Assert-Check ($status.Text -eq $result -and $logLink.Text -match 'недоступна|unavailable' -and $save.Enabled) 'missing folder keeps result and save action'
         foreach ($fallback in $false,$true) {
             $logFolders = @($folder)
             if ($fallback) { $logFolders = @($blocked,$folder) }
@@ -2418,6 +2500,15 @@ function Get-SampleHardware($case) {
             Add-Member -InputObject $session ScriptMethod CreateUpdateSearcher { $this }
             Add-Member -InputObject $session ScriptMethod GetTotalHistoryCount { if ($case -eq 'history') { 101 } elseif ($case -eq 'updates') { 8 } else { 3 } }
             Add-Member -InputObject $session ScriptMethod QueryHistory {
+                if ($case -eq 'partial-update') {
+                    $date = [datetime]'2026-02-04'
+                    @{ Operation=1; ResultCode=4; Title='KB101'; Date=$date; HResult=-1 }
+                    @{ Operation=1; ResultCode=4; Title='KB102'; Date=$date; HResult='PRIVATE' }
+                    @{ Operation=1; ResultCode=4; Title='KB103'; HResult=3; UpdateIdentity=@{UpdateID='X'; RevisionNumber=1} }
+                    @{ Operation=1; ResultCode=4; Title='KB103'; Date=$date; HResult=4; UpdateIdentity=@{UpdateID='X'; RevisionNumber=1} }
+                    @{ Operation=1; ResultCode=4; Title='KB104'; Date=$date; HResult=5 }
+                    return
+                }
                 if ($case -eq 'updates') {
                     $date = [datetime]'2026-01-03'
                     @{Operation=2; ResultCode=2; Date=$date; Title='KB500'}
@@ -2454,7 +2545,7 @@ function Get-SampleHardware($case) {
         $p
     }
     if ($case -like 'memory-*' -or $case -like 'recovery-*') { return Get-HardwareData $true @{} $true $true $system }
-    if ($case -in 'updates','superseded') { return Get-HardwareData $false @{} $true $true $system }
+    if ($case -in 'updates','superseded','partial-update') { return Get-HardwareData $false @{} $true $true $system }
     # Limit inventory to the providers under test. No screens, battery or firmware.
     $sample = @{}
     Read-LWInventory $sample $false $false $true @('Windows','Processor','Network','Motherboard','Graphics') $system
@@ -2516,6 +2607,14 @@ function Test-InfoSources([bool]$ru) {
 
 function Test-HealthHistory([bool]$ru) {
     $admin = $false
+    $run = @{ReportKind='health'; Detailed=$true}
+    $outputBox.Clear()
+    $partial = Get-SampleHardware partial-update
+    Complete-SystemInfo $partial
+    $report = Get-ReportText
+    Assert-Check ($partial.UpdatePartial -and $report -match (LocalText 'история обновлений неполная' 'update history is incomplete') -and
+        $report -match '(?s)KB101.*0xFFFFFFFF.*KB102.*(Дата неизвестна|Unknown date).*KB103.*0x00000003.*KB104.*0x00000005' -and
+        $report -notmatch 'PRIVATE|0x00000004') "one malformed update keeps valid rows and latest attempt $ru"
     $run = @{ReportKind='health'; Detailed=$true}
     $outputBox.Clear()
     $data = Get-SampleHardware updates
@@ -3242,6 +3341,16 @@ function Test-InventoryMenu {
 }
 
 function Test-SourceFiles {
+    $name = 'Local\WR-Test-' + [guid]::NewGuid()
+    $first = Open-WindowSignal $name $false
+    try {
+        $next = Open-WindowSignal $name 'diagnose'
+        Assert-Check ($next -and !(Open-WindowSignal $name $false) -and $first.WaitOne(0)) 'duplicate opening while preparing elevation'
+        $first.Dispose()
+        Assert-Check (!(Open-WindowSignal $name $false) -and $next.WaitOne(0)) 'elevated window keeps session signal'
+    } finally { $first.Dispose(); if ($next) { $next.Dispose() } }
+    $again = Open-WindowSignal $name $false
+    try { Assert-Check $again 'startup allowed after last window closes' } finally { $again.Dispose() }
     $folder = [IO.Path]::Combine([IO.Path]::GetTempPath(), ([guid]::NewGuid().ToString() + ' Исходники [1] & !'))
     $launcher = [IO.Path]::Combine($folder, 'Start.cmd')
     $infoLauncher = Join-Path $folder 'SystemInfo.cmd'
@@ -3708,13 +3817,46 @@ function Test-WimControls {
 }
 
 function Test-ProgressOutput {
+    $run.Clock = @{ Elapsed=[timespan]::Zero }
     Test-RegionalProgress
-    $text = 'Проверка 62,3%'
+    foreach ($ru in $true,$false) {
+        $run.Title = Get-StepTitle 'dism.exe /Online /Cleanup-Image /ScanHealth' 0 2
+        Assert-Check ($run.Title -eq (LocalText 'Шаг 1 из 2. DISM проверяет хранилище компонентов Windows' 'Step 1 of 2. DISM scans the Windows component store')) "scan description $ru"
+        foreach ($plan in Get-RecoveryPlans 19045 $true) {
+            foreach ($command in $plan.Steps) {
+                $title = Get-StepTitle $command 0 1
+                Assert-Check ($title -match 'DISM |SFC |CHKDSK ' -and $title -notmatch '\.exe') "step description $($plan.Id) $ru"
+            }
+        }
+        $pipe = @{Pending=$true}
+        Add-RecoveryOutput "[= 99,9% =]`r" $pipe
+        Assert-Check ($progress.Value -eq 99 -and $null -eq $run.AtHundred) "fraction below 100 $ru"
+        Add-RecoveryOutput "[= 37% =]`r" $pipe
+        foreach ($invalid in '100.1','100,0001','１００．９','101','1000') {
+            Add-RecoveryOutput "[= $invalid% =]`r" $pipe
+            Assert-Check ($progress.Value -eq 37 -and $null -eq $run.AtHundred) "reject $invalid% $ru"
+        }
+        Add-RecoveryOutput (LocalText 'Проверка 100%' 'Verification 100%') $pipe
+        Add-RecoveryOutput " error`r" $pipe
+        Assert-Check ($progress.Value -eq 37 -and $null -eq $run.AtHundred -and $outputBox.Text.Contains('100% error')) "split error is not completion $ru"
+        Add-RecoveryOutput '[== 100.0% ==]' $pipe
+        Assert-Check ($progress.Value -eq 37) "no premature 100 at chunk boundary $ru"
+        $pipe.Pending = $false
+        Add-RecoveryOutput '' $pipe
+        Assert-Check ($progress.Value -eq 100 -and $null -ne $run.AtHundred) "valid 100 at EOF $ru"
+        Add-RecoveryOutput "[== 1% ==]`r" $pipe
+        Assert-Check ($progress.Value -eq 1 -and $null -eq $run.AtHundred) "second progress cycle $ru"
+        $pipe.Pending = $true
+        Add-RecoveryOutput (LocalText 'Проверка 100%' 'Verification 100%') $pipe
+        Add-RecoveryOutput (LocalText " завершена.`r" " complete.`r") $pipe
+        Assert-Check ($progress.Value -eq 100 -and $null -ne $run.AtHundred -and (Get-ReportText) -match '100% error') "valid continuation keeps earlier error in TXT $ru"
+    }
+    $text = "Проверка 62,3% завершена.`r"
     $pipe = @{ Pending = $true }
     Add-RecoveryOutput $text $pipe
     Assert-Check ($progress.Value -eq 62) 'decimal progress'
     Add-RecoveryOutput "`rПроверка 9" $pipe
-    Add-RecoveryOutput '8.5%' $pipe
+    Add-RecoveryOutput "8.5% завершена.`r" $pipe
     Assert-Check ($progress.Value -eq 98) 'split progress'
     $outputBox.Clear()
     $pipe = @{ Pending = $true }
@@ -3903,6 +4045,7 @@ if ($Gui) {
         }
         Queue = {
             foreach ($language in $true,$false) {
+                Test-ElevationHandoff $language
                 Test-ToolFailures $language
                 Test-EmptySelection $language
                 Test-StartFailure $language
