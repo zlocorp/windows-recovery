@@ -94,7 +94,7 @@ jobs:
           cat *.sha256
 
       - name: Publish the release after verifying the draft
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         env:
           PACKAGE: ${{ needs.build.outputs.package }}
         with:
